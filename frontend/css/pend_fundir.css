@@ -7,19 +7,65 @@
 /* Calendario de pendiente de fundir */
 .cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
 .cal-grid.cal-header { margin-bottom: 4px; }
+/* Columna extra (8va) con las fundiciones necesarias esa semana -- ver
+   _pendFundirPlanSemanalHasta/_pendFundirCeldaSemanalHtml. Más angosta que
+   las 7 columnas de día, aplica tanto a la fila de encabezado (Lun..Dom + 🔥)
+   como a la grilla de celdas, para que ambas sigan alineadas entre sí. */
+.cal-grid.cal-grid-sem { grid-template-columns: repeat(7, minmax(0, 1fr)) minmax(37px, 0.68fr); }
+.cal-dow.cal-dow-sem { text-transform: none; letter-spacing: normal; overflow-wrap: anywhere; line-height: 1.15; }
+.cal-celda.cal-sem-nec { align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: var(--accent); cursor: default; }
+.cal-total-semanas { align-items: center; margin-top: 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
+.cal-total-semanas > span { grid-column: span 7; padding: 5px 8px; text-align: right; font-size: 12px; font-weight: 600; }
+.cal-total-semanas > strong { padding: 5px 2px; text-align: center; font-size: 14px; color: var(--accent); }
+/* Semana atrasada: la capacidad configurada ("Días de fundición por
+   semana") no alcanzó para cubrirla -- ver _pendFundirSimularSemanas. */
+.cal-celda.cal-sem-nec-atrasada { color: var(--red); background: #ef535022; }
+.cal-aviso-atraso, .cal-alerta-banner {
+  color: var(--red); background: #ef535022; border: 1px solid currentColor; border-radius: 6px;
+  cursor: pointer; font: inherit; font-weight: 700;
+}
+.cal-aviso-atraso { padding: 1px 4px; font-size: 11px; margin-left: 4px; }
+.cal-alerta-banner { padding: 6px 10px; margin: 0 6px 8px 0; font-size: 12px; text-align: left; }
+.cal-semana-atrasada { background: #ef535015; }
+.cal-semana-atrasada .cal-mes-td-sem { color: var(--red); font-weight: 700; }
 .cal-dow { text-align: center; font-size: 10px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; padding: 2px 0; }
 .cal-celda { min-height: 58px; background: var(--surface2); border: 1px solid var(--border); border-radius: 5px; padding: 4px 5px; display: flex; flex-direction: column; gap: 2px; }
-.cal-celda.cal-vacia { background: transparent; border-color: transparent; }
-.cal-celda.cal-hoy { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.cal-celda.cal-fuera-mes .cal-num { font-weight: 400; opacity: .76; }
 .cal-celda.cal-vencida { border-color: var(--red); }
+.cal-celda.cal-hoy {
+  border-color: #66caff;
+  box-shadow: inset 0 0 0 1px #66caff;
+  animation: cal-hoy-borde 1.8s ease-in-out infinite;
+}
+@keyframes cal-hoy-borde {
+  0%, 100% { border-color: #66caff; box-shadow: inset 0 0 0 1px #66caff; }
+  50% { border-color: #66caff55; box-shadow: inset 0 0 0 1px #66caff22; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cal-celda.cal-hoy { animation: none; }
+}
 .cal-num { font-size: 11px; color: var(--muted); font-weight: 600; }
 .cal-hoy .cal-num { color: var(--accent); }
+/* Fin de semana/feriado (rojo) y puente -- día no laborable "turístico"
+   decretado puntualmente, no cualquier día entre un feriado y un fin de
+   semana (amarillo) -- ver /api/calendario/dias. El fondo de la celda entera
+   se tiñe (no solo el número) y el borde de hoy/vencida sigue viéndose
+   encima, son dos indicadores independientes sobre la misma celda. */
+.cal-celda.cal-nolaborable { background: #ef535022; }
+.cal-celda.cal-puente-dia  { background: #ffa72622; }
+.cal-num.cal-num-nolaborable { color: var(--red); }
+.cal-num.cal-num-puente { color: var(--yellow); }
+.cal-feriado-nombre { font-size: 8.5px; line-height: 1.15; color: var(--text); font-weight: 600; }
+.cal-nolaborable .cal-feriado-nombre { color: var(--red); }
+.cal-puente-dia .cal-feriado-nombre { color: var(--yellow); }
 .cal-badge { font-size: 10px; font-weight: 600; padding: 1px 4px; border-radius: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cal-badge.cal-ini { background: #9575cd33; color: #b39ddb; }
 .cal-badge.cal-prog { background: #42a5f533; color: #7cc0f8; }
 .cal-badge.cal-fund { background: #ffa72633; color: #ffc477; }
 .cal-badge.cal-prog-bat { background: #00897b55; color: #64d8cb; font-weight: 700; }
 .cal-badge.cal-fund-bat { background: #e6510055; color: #ffab5e; font-weight: 700; }
+.cal-badge.cal-ent { background: #43a04733; color: #a5d6a7; }
+.cal-badge.cal-ent-bat { background: #1b5e2066; color: #81c784; font-weight: 700; }
 .cal-anual-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 10px; align-items: start; }
 .cal-mes-celda { background: var(--surface2); border: 1px solid var(--border); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; cursor: pointer; transition: border-color .15s; }
 .cal-mes-celda:hover { border-color: var(--accent); }
@@ -27,10 +73,15 @@
 .cal-mes-nombre { font-size: 12px; font-weight: 600; color: var(--text); }
 .cal-mes-tabla { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .cal-mes-tabla th { text-align: left; padding: 2px 5px 4px; font-size: 9px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; border-bottom: 1px solid var(--border); }
-.cal-mes-tabla th:first-child { width: 34px; }
+.cal-mes-tabla th:first-child { width: 66px; }
+.cal-mes-tabla th:last-child { white-space: normal; }
 .cal-mes-tabla td { padding: 3px 5px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .cal-mes-tabla tr:last-child td { border-bottom: none; }
-.cal-mes-td-sem { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.cal-mes-tabla .cal-mes-total td {
+  text-align: right; font-weight: 700; background: var(--surface); border-top: 1px solid var(--border);
+  padding-top: 6px; white-space: normal;
+}
+.cal-mes-td-sem { font-size: 10px; color: var(--muted); }
 .cal-semana-vencida .cal-mes-td-sem { color: var(--red); font-weight: 700; }
 .cal-mes-td-badges { display: flex; flex-direction: column; gap: 2px; }
 .cal-mes-vacio { font-size: 11px; color: var(--muted); }
@@ -43,4 +94,80 @@
   background: rgba(0,0,0,.7); align-items: flex-start; justify-content: center; padding-top: 60px;
 }
 #pend-fundir-detalle-modal.open { display: flex; }
+#pend-fundir-detalle-modal > .probeta-mbox { width: min(1200px, calc(100vw - 32px)); }
+#pend-fundir-detalle-modal-body .tbl-wrap { overflow-x: auto; }
+#pend-fundir-detalle-modal-body .tbl-wrap > table { width: 100%; }
+#pend-fundir-detalle-modal-body .tbl-wrap td { overflow-wrap: anywhere; }
+.pend-fundir-tabla-ot.tbl-wrap > table { width: 100%; border-collapse: separate; border-spacing: 0; }
+.pend-fundir-tabla-ot.tbl-wrap table thead th {
+  background-color: var(--surface2, #21262d);
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+.pend-fundir-detalle-fecha { white-space: nowrap; }
 .cal-badge.cal-ini-bat { background: #5e35b155; color: #c7a9ff; font-weight: 700; }
+
+/* Aviso de vencimiento en día no laborable junto al número de OT. */
+.pend-fundir-td-ot { position: relative; }
+.pend-fundir-ot-por-vencer::before {
+  content: ''; position: absolute; top: 0; left: 0;
+  width: 0; height: 0; border-style: solid; border-width: 10px 10px 0 0;
+  border-color: var(--red) transparent transparent transparent;
+}
+
+/* Punta negra en el extremo derecho de cada fila vencida. */
+.fila-vencida > td:last-child { position: relative; }
+.fila-vencida > td:last-child::after,
+.pend-fundir-td-vencida::after,
+.cal-tag-vencido::after {
+  content: ''; position: absolute; top: 0; right: 0;
+  width: 0; height: 0; border-style: solid; border-width: 12px 0 0 12px;
+  border-color: #000 transparent transparent transparent;
+  filter: drop-shadow(-1px 1px 0 rgb(255 255 255 / 28%));
+  pointer-events: none;
+}
+.pend-fundir-td-vencida { position: relative; }
+.pend-fundir-td-vencida::after {
+  right: auto; left: 0; border-width: 12px 12px 0 0;
+  filter: drop-shadow(1px 1px 0 rgb(255 255 255 / 28%));
+}
+.cal-tag-vencido { position: relative; padding-right: 17px; }
+.cal-tag-vencido::after { border-width: 9px 0 0 9px; }
+.cal-aviso-vencido {
+  cursor: pointer; border: 0; padding: 0; background: transparent;
+  position: absolute; inset: 0 0 0 auto; width: 17px; z-index: 1;
+}
+.cal-aviso-vencido:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#pend-fundir-alerta-dialog {
+  margin: auto; padding: 0; width: min(1200px, calc(100vw - 32px)); max-height: calc(100dvh - 32px);
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
+}
+#pend-fundir-alerta-dialog::backdrop { background: rgba(0,0,0,.65); }
+.pend-fundir-alerta-contenido { padding: 18px; }
+.pend-fundir-alerta-contenido h3 { margin-bottom: 10px; }
+.pend-fundir-alerta-contenido dl { display: grid; grid-template-columns: 1fr auto; gap: 7px 14px; margin: 14px 0; }
+.pend-fundir-alerta-contenido dd { font-weight: 700; text-align: right; margin: 0; }
+.pend-fundir-alerta-contenido h4 { margin: 14px 0 6px; }
+.pend-fundir-alerta-lista .tbl-wrap { overflow: auto; max-height: 42vh; isolation: isolate; }
+.pend-fundir-alerta-lista .pend-fundir-tabla-ot thead th { position: sticky; top: 0; z-index: 3; }
+.pend-fundir-alerta-lista td { overflow-wrap: anywhere; }
+.pend-fundir-alerta-contenido form { text-align: right; margin-top: 14px; }
+.cal-tag-sin-peso { border-left: 3px solid var(--yellow, #ffc84a); }
+.pend-fundir-aviso-sin-peso { color: var(--yellow, #ffc84a); font-weight: 700; white-space: nowrap; }
+.pend-fundir-leyenda-punta { display: inline-block; width: 9px; height: 9px; margin-right: 3px; vertical-align: middle; }
+.pend-fundir-leyenda-punta.pend-fundir-leyenda-rojo { background: var(--red); }
+.pend-fundir-leyenda-punta.pend-fundir-leyenda-negro { background: #000; border: 1px solid var(--border); }
+
+/* Colada real (Ajuste de Composición) y sugerencia de próxima -- ver
+   /api/fundicion/coladas_reales y /api/fundicion/proxima_colada_sugerida. */
+.cal-badge.cal-colada-real { background: #6d4c4133; color: #d7ccc8; }
+.cal-sugerencia { font-size: 9px; font-weight: 700; text-align: center; border-radius: 3px; padding: 1px 3px; margin-top: 1px; }
+.cal-sugerencia-prep { background: #7cb34233; color: #9ccc65; }
+.cal-sugerencia-colada { background: #ffa72633; color: #ffc477; }
+.cal-sugerencia-enlace {
+  display: block; width: 100%; padding: 0; border: 0; background: none;
+  color: inherit; font: inherit; cursor: pointer;
+}
+.cal-sugerencia-enlace:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cal-celda.cal-dia-prep { border-color: #7cb342; }
+.cal-celda.cal-dia-sugerido { border-color: #ffa726; }

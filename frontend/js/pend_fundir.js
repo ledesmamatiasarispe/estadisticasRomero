@@ -20,6 +20,37 @@
 // la UI de quien no la puede usar.
 let _tienePrecios = false;
 
+// Qué día arranca la semana en el calendario mensual (pantalla e impresión) --
+// mismo criterio que _tienePrecios: vive acá porque este archivo lo carga
+// también kiosk.html, que nunca define _AUTH ni toca esto -- default 'lunes'
+// para que el kiosko no cambie. index.html lo pone según la preferencia que
+// cada usuario eligió en "Opciones" (ver _opcionesUsuarioAplicar), guardada
+// por legajo en este navegador, mismo patrón que ultima_seccion_<legajo>.
+let _pendFundirSemanaInicio = 'lunes';
+function _pendFundirSetSemanaInicio(v) {
+  _pendFundirSemanaInicio = (v === 'domingo') ? 'domingo' : 'lunes';
+}
+// _CAL_DIAS_SEMANA (abajo) siempre arranca lunes -- rotarla, en vez de
+// mantener dos listas, para que agregar un idioma/orden nuevo el día de
+// mañana sea un solo lugar.
+function _pendFundirDiasSemanaOrdenadas() {
+  return _pendFundirSemanaInicio === 'domingo'
+    ? [_CAL_DIAS_SEMANA[6], ..._CAL_DIAS_SEMANA.slice(0, 6)]
+    : _CAL_DIAS_SEMANA;
+}
+// getDay() de JS ya da domingo=0 -- short-circuit para ese caso; lunes=0
+// pide el corrimiento de siempre.
+function _pendFundirOffsetInicio(primerDia) {
+  return _pendFundirSemanaInicio === 'domingo' ? primerDia.getDay() : (primerDia.getDay() + 6) % 7;
+}
+
+function _pendFundirDiasDelMes(año, mes) {
+  const offset = _pendFundirOffsetInicio(new Date(año, mes, 1));
+  const ultimoDia = new Date(año, mes + 1, 0).getDate();
+  const cantidad = Math.ceil((offset + ultimoDia) / 7) * 7;
+  return Array.from({ length: cantidad }, (_, i) => new Date(año, mes, 1 - offset + i));
+}
+
 // 'piezas' | 'kg' | 'pesos' -- que unidad muestran las barras/tooltip/subtitulo.
 // El nombre viejo (_pendFundirKgMode, booleano) se reemplaza por este modo de 3
 // estados; pesos_pendientes viene de la misma resolucion de precio que usa
@@ -36,6 +67,55 @@ let _pendFundirMeses = 6;
 
 function _pendFundirQS(extra) { return new URLSearchParams(extra).toString(); }
 
+// index.html define _esc() pero kiosk.html no -- este módulo es compartido
+// (ver cabecera del archivo), así que no puede depender de algo que solo
+// existe en uno de los dos. Mini escape propio, solo para meter el nombre
+// de un feriado (texto de una API externa) dentro de un atributo HTML.
+function _pendFundirEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Orden fijo pedido para agrupar materiales visualmente (no alfabetico ni por
+// cantidad) -- cada sub-lista es un grupo con su propia llave y su kg total.
+// Los materiales que no figuran acá van al final, en su orden normal. Movido
+// acá arriba (antes vivía más abajo, cerca de _ordenarPorGrupos) porque
+// _agruparPorMaterial y sus funciones de estilo la necesitan al cargar el
+// script, no solo en tiempo de ejecución.
+// '3/5' y '2/1' son códigos compuestos reales (ver "códdeagregados" en
+// Trabajos, junto con otros como '1/3'/'3/4'/'5/6' que no están pedidos acá
+// todavía) -- confirmado con el usuario: '3/5' va con el grupo del '5' y
+// '2/1' con el del '2' (fijo, no flexible como '1/2' -- ver _MATERIAL_FLEXIBLE).
+const _PEND_FUNDIR_GRUPOS = [
+  ['5', '1', '3', '7', '3/5'],
+  ['2', '1/2', '2/1'],
+  ['10', '12', '13', '8'],
+];
+
+// Color por letra de estado de Trabajo -- mismos colores que "Cargar moldeo"
+// (_moldeoColorEstado / _COLOR_INICIAL, _COLOR_PROGRAMADO, _COLOR_FUNDIDO,
+// más abajo) para I/P/O/C/F, así una OT se ve con el mismo color en
+// Trabajos, Cargar moldeo, las tablas de Vencidos/Próximos y acá (el
+// detalle de OTs del calendario de Pendiente de fundir) en vez de inventar
+// una paleta aparte en cada lugar. O y C se pintan como P porque "Cargar
+// moldeo" ya los trata como el mismo estado operativo (ver
+// _moldeoTraerRosterOTs en index.html) -- la letra en sí sigue
+// distinguiendo cuál es. Vive acá (no en index.html) porque kiosk.html
+// también la necesita.
+const _OT_COLOR_LETRA = {
+  A:'#e53935', a:'#e53935',
+  R:'#f9a825',
+  Y:'#c0ca33',
+  M:'#9e9d24',
+  L:'#7cb342',
+  K:'#43a047', k:'#43a047',
+  D:'#00897b', d:'#00897b',
+  T:'#3949ab',
+  B:'#8e24aa',
+  I:'#9575cd',
+  P:'#42a5f5', O:'#42a5f5', C:'#42a5f5',
+  F:'#ffa726',
+};
+
 // Batiplane SIEMPRE esta incluido (no es un filtro) -- su volumen se resalta
 // con un color mas oscuro dentro de cada barra/celda en vez de esconderse,
 // asi ninguna OT pendiente de fundir queda fuera de la vista por defecto.
@@ -51,6 +131,8 @@ const _COLOR_FUNDIDO               = '#ffa726bb';
 const _COLOR_FUNDIDO_PRINT         = '#ffa726';
 const _COLOR_FUNDIDO_BATIPLANE       = '#e65100';
 const _COLOR_FUNDIDO_BATIPLANE_PRINT = '#bf360c';
+const _COLOR_ENTREGADO_PRINT = '#2e7d32';
+const _COLOR_ENTREGADO_BATIPLANE_PRINT = '#1b5e20';
 
 const _PEND_FUNDIR_LEYENDA_BATIPLANE_HTML = `
   <div style="display:flex;align-items:center;gap:10px;font-size:10px;color:var(--muted);margin:2px 0 8px">
@@ -76,6 +158,23 @@ async function _renderPendienteFundirChart(canvasId, subtitleId, meses) {
   // calendario nace oculto) -- si el usuario navega afuera estando en modo
   // calendario, hay que resincronizar el flag con ese estado por defecto.
   _pendFundirCalMode = false;
+  // Invalida el calendario cacheado -- _togglePendFundirCal solo pide datos
+  // nuevos cuando _pendFundirCalData es null (para no repetir el fetch al
+  // tildar/destildar el modo calendario dentro de la MISMA visita a la
+  // pantalla). Sin este reset, una vez cargado una vez quedaba pegado para
+  // siempre en esa sesión -- invisible en index.html (la gente navega y
+  // recarga seguido), pero rompía la Presentación/kiosk: la diapositiva de
+  // calendario rota y vuelve a mostrarse durante días sin que la pestaña se
+  // recargue nunca, así que mostraba datos de hace días pegados.
+  _pendFundirCalData = null;
+  // Mismo motivo: la última colada real/secuencia de coladas sugeridas
+  // (Ajuste de Composición) también tiene que refrescarse en cada entrada
+  // fresca a la pantalla.
+  _pendFundirColadaSugerida = null;
+  _pendFundirSecuenciaColadas = null;
+  _pendFundirSecuenciaColadasPromesa = null;
+  _pendFundirColadasRealesCache = {};
+  _pendFundirColadasRealesPromesas = {};
   _drawPendienteFundirChart(canvasId, subtitleId, data);
 }
 
@@ -105,12 +204,21 @@ function _ciclarPendFundirModo() {
 // entrega (sumando todos los materiales) en vez de por material -- responde
 // "cuanto vence cada dia" en lugar de "cuanto pendiente hay por material".
 let _pendFundirCalMode   = false;
-let _pendFundirCalData   = null;  // {dias:[{fecha,programado,fundido}], sin_fecha}
+let _pendFundirCalData   = null;  // {dias, sin_fecha, entregadas: {fecha: segmento}}
 let _pendFundirCalCursor = null;  // Date (dia 1 del mes mostrado)
+const _PEND_FUNDIR_MESES_ALERTAS = 6;
 
 function _pendFundirCalId(canvasId) { return canvasId.replace('chart-', 'cal-'); }
 function _fechaISO(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
 function _mesDeHoy() { const d = new Date(); d.setDate(1); d.setHours(0, 0, 0, 0); return d; }
+
+async function _pendFundirCargarCalendario(meses) {
+  const datos = api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses, incluir_entregadas: true }));
+  const alertas = _pendFundirCargarBaseAlertas(Number(meses) === _PEND_FUNDIR_MESES_ALERTAS ? datos : null)
+    .catch(() => null);
+  const [calendario, diasAlertas] = await Promise.all([datos, alertas]);
+  return { ...calendario, diasAlertas };
+}
 
 async function _togglePendFundirCal() {
   if (!_pendFundirIds) return;
@@ -133,7 +241,7 @@ async function _togglePendFundirCal() {
   if (!_pendFundirCalCursor) _pendFundirCalCursor = _mesDeHoy();
   if (!_pendFundirCalData) {
     if (calBox) calBox.innerHTML = '<div class="empty">Cargando&#8230;</div>';
-    try { _pendFundirCalData = await api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses: _pendFundirMeses })); }
+    try { _pendFundirCalData = await _pendFundirCargarCalendario(_pendFundirMeses); }
     catch (e) { if (calBox) calBox.innerHTML = '<div class="empty">No se pudo cargar</div>'; return; }
   }
   _renderPendFundirCalendario(canvasId);
@@ -149,6 +257,18 @@ function _pendFundirCalCambiarPeriodo(delta) {
 
 function _pendFundirCalCambiarVista(vista) {
   _pendFundirCalVista = vista;
+  if (_pendFundirIds) _renderPendFundirCalendario(_pendFundirIds.canvasId);
+}
+
+// 'sugerido' (default, el comportamiento de siempre): las OT se muestran en
+// el día que la secuencia de coladas sugeridas las toma para fundir (con los
+// tags Preparación/Sugerido: colada), no en su fecha de entrega real.
+// 'vencimiento': cada OT se muestra en su fecha prevista de entrega.
+let _pendFundirCalModo = 'sugerido'; // 'sugerido' | 'vencimiento'
+
+function _pendFundirCalCambiarModo(modo) {
+  if (_pendFundirCalModo === modo) return;
+  _pendFundirCalModo = modo;
   if (_pendFundirIds) _renderPendFundirCalendario(_pendFundirIds.canvasId);
 }
 
@@ -170,30 +290,267 @@ function _pendFundirCalVistaBtnsHtml() {
   </span>`;
 }
 
+function _pendFundirCalModoBtnsHtml() {
+  const activo = 'background:var(--accent-dim);color:var(--accent)';
+  return `<span style="display:inline-flex;border:1px solid var(--border);border-radius:5px;overflow:hidden;margin-left:10px">
+    <button class="page-btn" style="border:none;border-radius:0;padding:3px 10px;${_pendFundirCalModo === 'sugerido' ? activo : ''}" onclick="_pendFundirCalCambiarModo('sugerido')" title="Las OT se muestran en el día que la secuencia de coladas sugeridas las toma para fundir">Sugerido para fundir</button>
+    <button class="page-btn" style="border:none;border-radius:0;padding:3px 10px;${_pendFundirCalModo === 'vencimiento' ? activo : ''}" onclick="_pendFundirCalCambiarModo('vencimiento')" title="Cada OT se muestra en su propia fecha de entrega">Por vencimiento</button>
+  </span>`;
+}
+
 function _pendFundirCalImprimirBtnHtml() {
   return `<button class="page-btn" style="padding:3px 10px;margin-left:10px" onclick="_imprimirPendFundirCalendario()">&#128438; Imprimir</button>`;
 }
 
 function _pendFundirCalSinFechaHtml() {
   const sf = _pendFundirCalData.sin_fecha;
-  const sfIni = sf && sf.inicial.ots;
-  const sfProg = sf && sf.programado.ots;
-  const sfFund = sf && sf.fundido.ots;
-  if (!sfIni && !sfProg && !sfFund) return '';
+  if (!sf) return '';
+  const segmentos = [
+    [sf.inicial, 'iniciales'],
+    [sf.programado, 'programadas'],
+  ];
+  if (_pendFundirCalModo === 'vencimiento') segmentos.push([sf.fundido, 'fundidas'], [sf.entregado, 'entregadas']);
+  const resumen = segmentos.filter(([seg]) => seg?.ots)
+    .map(([seg, estado]) => fmt(seg.ots) + ' OT ' + estado + ' (' + fmtKg(seg.kg_pendientes) + ')')
+    .join(' &middot; ');
+  if (!resumen) return '';
   return `<div style="font-size:11px;color:var(--muted);margin-top:10px">
-      &#9888; Sin fecha de entrega cargada:
-      ${sfIni ? fmt(sf.inicial.ots) + ' OT iniciales (' + fmtKg(sf.inicial.kg_pendientes) + ')' : ''}
-      ${sfIni && (sfProg || sfFund) ? ' &middot; ' : ''}
-      ${sfProg ? fmt(sf.programado.ots) + ' OT programadas (' + fmtKg(sf.programado.kg_pendientes) + ')' : ''}
-      ${sfProg && sfFund ? ' &middot; ' : ''}
-      ${sfFund ? fmt(sf.fundido.ots) + ' OT fundidas (' + fmtKg(sf.fundido.kg_pendientes) + ')' : ''}
+      &#9888; Sin fecha de entrega cargada: ${resumen}
     </div>`;
 }
 
+// Última colada real (Ajuste de Composición) -- null = todavía no se pidió
+// esta visita a la pantalla (se resetea junto con _pendFundirCalData en
+// _renderPendienteFundirChart, mismo motivo de siempre: que el kiosk no se
+// quede con un dato de hace días). {} (objeto con todo en null) una vez que
+// se pidió y no hay dato (Ajuste no tiene credenciales o no contestó) -- para
+// no reintentar en cada re-render de la MISMA visita.
+let _pendFundirColadaSugerida = null;
+async function _pendFundirCargarColadaSugerida() {
+  try { return await api('/api/fundicion/proxima_colada_sugerida') || {}; }
+  catch (e) { return {}; }
+}
+
+// Próximo ciclo (preparación + colada) después de una fecha de colada dada --
+// mismo criterio que calcula el backend para la primera colada sugerida (ver
+// get_proxima_colada_sugerida en main.py), iterado acá para el resto de la
+// secuencia: cada colada necesita su propio día de preparación antes (no se
+// solapan, confirmado con el usuario), así que dos coladas nunca quedan en
+// días hábiles consecutivos.
+function _pendFundirProximoCiclo(fechaColadaAnterior) {
+  const [y, m, d] = fechaColadaAnterior.split('-').map(Number);
+  const prep = _pendFundirProximoHabil(_fechaISO(new Date(y, m - 1, d + 1)));
+  const [py, pm, pd] = prep.split('-').map(Number);
+  const colada = _pendFundirProximoHabil(_fechaISO(new Date(py, pm - 1, pd + 1)));
+  return { prep, colada };
+}
+
+// Secuencia completa de coladas sugeridas (pedido explícito del usuario): se
+// arma sobre la MISMA resolución por horno que ya hace _agruparPorMaterial
+// para la vista "por materiales" de Vencidos/Próximos (divisiones de
+// ~_pendFundirHornoKgValor() kg de UN material cada una, nodulares en un
+// horno y grises en otro, ver _PEND_FUNDIR_GRUPOS) -- pero NO se reparte por
+// posición en la lista plana de esa vista (ordenada por fecha más urgente
+// MEZCLANDO grupos): confirmado con el usuario, "son 3 hornos distintos en
+// 1 mismo día de colada", así que acá se separa en una cola por grupo (gi) y
+// cada día toma hasta 3 franjas, priorizando SIEMPRE un grupo que todavía no
+// aportó nada ese día (hornos distintos mientras alcance). Si en ese momento
+// hay menos de 3 grupos con algo pendiente, el día se completa repitiendo el
+// grupo que quede (confirmado con el usuario: "puede repetir el mismo
+// grupo, osea hacer 3 hornos del grupo 5") en vez de quedar corto. Se repite
+// (con su propio día de preparación) hasta vaciar las 3 colas enteras. null
+// = todavía no se pidió esta visita; [] una vez pedido si no hay colada
+// sugerida o no hay nada pendiente.
+let _pendFundirSecuenciaColadas = null;
+// Promesa en vuelo del fetch de arriba -- evita pedirlo dos veces si
+// _renderPendFundirCalendario se re-entra (otro disparador, p.ej. cambiar de
+// mes) antes de que la primera resuelva. Ver _pendFundirAsegurarSecuenciaColadas.
+let _pendFundirSecuenciaColadasPromesa = null;
+function _pendFundirAsegurarSecuenciaColadas() {
+  if (_pendFundirSecuenciaColadas !== null) return Promise.resolve(_pendFundirSecuenciaColadas);
+  if (!_pendFundirSecuenciaColadasPromesa) {
+    _pendFundirSecuenciaColadasPromesa = _pendFundirCargarSecuenciaColadas().then(d => {
+      _pendFundirSecuenciaColadas = d;
+      _pendFundirSecuenciaColadasPromesa = null;
+      return d;
+    });
+  }
+  return _pendFundirSecuenciaColadasPromesa;
+}
+async function _pendFundirCargarSecuenciaColadas() {
+  const sugerida = await _pendFundirCargarColadaSugerida();
+  _pendFundirColadaSugerida = sugerida;
+  if (!sugerida.dia_colada_sugerido) return [];
+  let vencidos, proximos;
+  try {
+    [vencidos, proximos] = await Promise.all([
+      api('/api/dashboard/vencidos?' + _pendFundirQS({ meses: _pendFundirMeses })),
+      api('/api/dashboard/proximos'),
+    ]);
+  } catch (e) { return []; }
+  // Una OT en estado Fundido ('F') ya pasó por el horno -- si todavía queda
+  // kg "pendiente" en su fila (cantidadpedida - hecho > 0) no es que falte
+  // fundir más de ESA OT: es el patrón de Access de OT origen/reemplazo (ver
+  // docs del dominio) -- el resto ya tiene (o va a tener) su propia OT de
+  // reemplazo, que aparece acá con SU PROPIO estado (Inicial/Programado) y
+  // su propio kg. Contar la Fundido de nuevo duplicaría ese kg en la
+  // secuencia sugerida -- pedido explícito del usuario ("no quiero que
+  // aparezcan las OT fundidas" en este modo). No se toca `rows` de ningún
+  // otro lugar (p.ej. la vista "por materiales" de Vencidos/Próximos en
+  // index.html) -- esto es solo el insumo de ESTA secuencia.
+  //
+  // Pero excluir solo 'F' no alcanza: a diferencia del calendario normal
+  // (_FILTRO_OT_ACTIVA_CALENDARIO en main.py, que solo deja pasar
+  // I/P/O/C/F), Vencidos/Próximos no filtra por estadotrabajo de la OT --
+  // "last_ot" en _PROXIMOS_SELECT toma la OT de mayor id del ítem sea cual
+  // sea su estado, y el filtro de ítem (tot_entregada=0) no lo nota si la
+  // entrega quedó asentada como remito sin control. Resultado real
+  // encontrado: OTs en 'R' (Remito s/Ctrl) y 'L' (Listo p/Entregar) --ya
+  // fundidas y despachadas o a punto, nada que fundir-- se filtraban igual
+  // que una OT viva y terminaban sugeridas para fundir, con "pendientes"
+  // calculado sobre producción/rechazo en 0 (nunca se cargaron para ese
+  // remito informal) como si fuera la cantidad pedida entera. Por eso la
+  // lista blanca explícita (I/P/O/C), no una exclusión de F sola.
+  const _PRE_FUNDICION = new Set(['I', 'P', 'O', 'C']);
+  const rows = [...(vencidos || []), ...(proximos || [])].filter(r => _PRE_FUNDICION.has(r.ot_estado_cod));
+  const { filas, grupos } = _agruparPorMaterial(rows, 'vencidos');
+  // grupos[].filas es la CANTIDAD de filas de esa división (no el array) --
+  // las filas en sí son un tramo del array plano `filas`, desde `inicio`.
+  const gruposConPartes = grupos.map(g => ({ ...g, partes: filas.slice(g.inicio, g.inicio + g.filas) }));
+
+  // Cola por horno (grupo de material) -- conserva el orden cronológico que
+  // _agruparPorMaterial ya le dio a las divisiones DENTRO de cada grupo
+  // (division 0, 1, 2... de ese grupo, en ese orden).
+  const colaPorGrupo = new Map();
+  for (const g of gruposConPartes) {
+    if (!colaPorGrupo.has(g.gi)) colaPorGrupo.set(g.gi, []);
+    colaPorGrupo.get(g.gi).push(g);
+  }
+
+  const secuencia = [];
+  let fechaPrep = sugerida.dia_preparacion;
+  let fechaColada = sugerida.dia_colada_sugerido;
+  while ([...colaPorGrupo.values()].some(cola => cola.length)) {
+    // Hasta 3 franjas por día. Una división "completa" (>= _PEND_FUNDIR_UMBRAL_FRANJA
+    // de _pendFundirHornoKgValor()) pesa más que ser de un horno distinto --
+    // pedido explícito del usuario ("lo ideal sería que los 3 grupos tengan
+    // al menos 950kg cada uno"): la ÚLTIMA división de un grupo casi agotado
+    // puede ser chica (es lo único que le queda, _partirEnDivisiones no la
+    // rellena con nada), y antes se usaba igual solo por ser de un horno
+    // nuevo, dejando el día corto mientras otro horno ya usado ese día
+    // todavía tenía una división llena esperando. Orden de preferencia: 1)
+    // horno nuevo con franja completa (la más urgente de esos), 2) horno
+    // repetido con franja completa (ídem) -- hasta acá, diversidad gana. Si
+    // NINGUNA franja completa queda disponible (ni nueva ni repetida, pedido
+    // explícito del usuario tras ver días que seguían quedando cortos: "3)
+    // horno nuevo chico" elegía por urgencia un chico mientras un repetido
+    // más grande esperaba sin usarse), se elige la MÁS GRANDE entre todas
+    // las que queden -- nueva o repetida, ya da igual, lo que importa en ese
+    // punto es no desperdiciar capacidad. Una franja chica que no entra ni
+    // ahí queda en su cola para otro día (eventualmente se usa, no se
+    // pierde).
+    const divisiones = [];
+    const usadosHoy = new Set();
+    const umbralKg = _pendFundirHornoKgValor() * _PEND_FUNDIR_UMBRAL_FRANJA;
+    while (divisiones.length < 3) {
+      const nuevos = [...colaPorGrupo.entries()].filter(([gi, cola]) => cola.length && !usadosHoy.has(gi));
+      const repetidos = [...colaPorGrupo.entries()].filter(([gi, cola]) => cola.length && usadosHoy.has(gi));
+      const masUrgente = (lista) => {
+        if (!lista.length) return null;
+        return lista.reduce((mejor, c) => (!mejor || c[1][0].urg < mejor[1][0].urg) ? c : mejor, null);
+      };
+      const masGrande = (lista) => {
+        if (!lista.length) return null;
+        return lista.reduce((mejor, c) => (!mejor || c[1][0].kg > mejor[1][0].kg) ? c : mejor, null);
+      };
+      const candidato =
+        masUrgente(nuevos.filter(([, cola]) => cola[0].kg >= umbralKg)) ||
+        masUrgente(repetidos.filter(([, cola]) => cola[0].kg >= umbralKg)) ||
+        masGrande([...nuevos, ...repetidos]);
+      if (!candidato) break;
+      const [gi, cola] = candidato;
+      divisiones.push(cola.shift());
+      usadosHoy.add(gi);
+    }
+    secuencia.push({ fechaPrep, fechaColada, divisiones });
+    const siguiente = _pendFundirProximoCiclo(fechaColada);
+    fechaPrep = siguiente.prep;
+    fechaColada = siguiente.colada;
+  }
+  return secuencia;
+}
+
+// Coladas reales por rango visible -- undefined = todavía
+// no se pidió, {fecha: [...]} una vez resuelto (puede ser {} si no hubo
+// ninguna, pero ya no es undefined). Ver _pendFundirAsegurarColadasReales
+// para la promesa en vuelo (mismo motivo que _pendFundirSecuenciaColadasPromesa).
+let _pendFundirColadasRealesCache = {};
+let _pendFundirColadasRealesPromesas = {}; // rango -> promesa en vuelo
+async function _pendFundirCargarColadasReales(desde, hasta) {
+  try { return await api('/api/fundicion/coladas_reales?' + _pendFundirQS({ desde, hasta })); }
+  catch (e) { return {}; }
+}
+function _pendFundirAsegurarColadasReales(desde, hasta) {
+  const claveMes = desde + '/' + hasta;
+  if (_pendFundirColadasRealesCache[claveMes] !== undefined) return Promise.resolve(_pendFundirColadasRealesCache[claveMes]);
+  if (!_pendFundirColadasRealesPromesas[claveMes]) {
+    _pendFundirColadasRealesPromesas[claveMes] = _pendFundirCargarColadasReales(desde, hasta).then(d => {
+      _pendFundirColadasRealesCache[claveMes] = d;
+      delete _pendFundirColadasRealesPromesas[claveMes];
+      return d;
+    });
+  }
+  return _pendFundirColadasRealesPromesas[claveMes];
+}
+
+// Pinta la grilla real solo cuando TODO lo que necesita ya está resuelto --
+// pedido explícito del usuario ("quiero que primero calcule todo y luego
+// muestre la información"): antes se pintaba de entrada con lo que hubiera
+// en cache en ese instante (secuencia sugerida null -> se trataba como [],
+// coladas reales del mes todavía sin pedir -> {}, feriados del año sin
+// cargar -> fechas sin clasificar) y se volvía a pintar cuando cada fetch
+// resolvía -- con la columna de fundiciones necesarias y los tags "Sugerido:
+// colada" calculados a partir de la secuencia, ese primer pintado mostraba
+// números equivocados (0, sin tags) por un instante que después saltaban a
+// los reales. Ahora, si falta algo, se muestra "Cargando" y se espera TODO
+// (Promise.all) antes de pintar -- una sola vez, con el resultado final.
 function _renderPendFundirCalendario(canvasId) {
   const el = $id(_pendFundirCalId(canvasId));
   if (!el || !_pendFundirCalData) return;
-  if (_pendFundirCalVista === 'año') _renderPendFundirCalendarioAnual(el);
+  const esAnual = _pendFundirCalVista === 'año';
+  const año = _pendFundirCalCursor.getFullYear(), mes = _pendFundirCalCursor.getMonth();
+  const diasVisibles = esAnual ? [] : _pendFundirDiasDelMes(año, mes);
+
+  // Feriados del año de "hoy" (+1, por si el plan semanal de
+  // _pendFundirSimularSemanas cruza fin de año) Y del año que se está
+  // mostrando (+1, por si fin de diciembre corre producción a enero) --
+  // antes esto vivía solo en la vista mensual, así que la vista anual (la
+  // que tiene configurada la Presentación/kiosk) nunca llegaba a cargarlo:
+  // la columna de fundiciones necesarias quedaba calculando días hábiles sin
+  // descontar feriados/puentes para siempre, dando un número distinto al de
+  // la pestaña de Trabajos (que entra en vista mensual al menos una vez).
+  const añoHoy = new Date().getFullYear();
+  const añosFeriados = new Set([añoHoy, añoHoy + 1, año, año + 1, ...diasVisibles.map(fecha => fecha.getFullYear())]);
+  const faltanFeriados = [...añosFeriados].filter(a => !_pendFundirFeriadosCache[a]);
+  const faltaSecuencia = _pendFundirSecuenciaColadas === null;
+  // Coladas reales: solo las usa la vista mensual (badge "N colada(s) real(es)"
+  // en el día) -- la anual no las muestra, así que no hay nada que esperar ahí.
+  const desde = esAnual ? '' : _fechaISO(diasVisibles[0]);
+  const hasta = esAnual ? '' : _fechaISO(diasVisibles.at(-1));
+  const faltanColadasReales = !esAnual && _pendFundirColadasRealesCache[desde + '/' + hasta] === undefined;
+
+  if (faltanFeriados.length || faltaSecuencia || faltanColadasReales) {
+    el.innerHTML = '<div class="empty">Cargando&#8230;</div>';
+    const tareas = faltanFeriados.map(a => _pendFundirAsegurarFeriados(a));
+    if (faltaSecuencia) tareas.push(_pendFundirAsegurarSecuenciaColadas());
+    if (faltanColadasReales) {
+      tareas.push(_pendFundirAsegurarColadasReales(desde, hasta));
+    }
+    Promise.all(tareas).then(() => { if (_pendFundirIds) _renderPendFundirCalendario(_pendFundirIds.canvasId); });
+    return;
+  }
+
+  if (esAnual) _renderPendFundirCalendarioAnual(el);
   else _renderPendFundirCalendarioMensual(el);
 }
 
@@ -201,14 +558,24 @@ function _renderPendFundirCalendario(canvasId) {
 // badges: resto + Batiplane en color mas oscuro cuando corresponde, uno solo
 // si no hay Batiplane ese periodo -- misma regla en dia, semana y mes.
 // seg: {ots, kg, batOts, batKg}
-function _pendFundirCalBadgeHtml(seg, clase, titulo) {
-  if (!seg || !seg.ots) return '';
-  if (!seg.batOts) return `<div class="cal-badge ${clase}" title="${titulo}">${fmt(seg.ots)} OT &middot; ${fmtKg(seg.kg)}</div>`;
-  const restoOts = seg.ots - seg.batOts, restoKg = seg.kg - seg.batKg;
-  const restoHtml = restoOts > 0
-    ? `<div class="cal-badge ${clase}" title="${titulo}">${fmt(restoOts)} OT &middot; ${fmtKg(restoKg)}</div>` : '';
-  return restoHtml
-    + `<div class="cal-badge ${clase}-bat" title="${titulo} (Batiplane)">${fmt(seg.batOts)} OT &middot; ${fmtKg(seg.batKg)}</div>`;
+function _pendFundirCalBadgeHtml(seg, clase, titulo, unidad = 'OT', fechas) {
+  if (!seg?.ots) return '';
+  const badge = (ots, kg, claseBadge, tituloBadge, vencidas, sinPeso) => {
+    if (ots <= 0) return '';
+    const marca = vencidas > 0 ? ' cal-tag-vencido' : '';
+    const aviso = marca ? ' · Incluye OT vencidas' : '';
+    const marcaSinPeso = sinPeso > 0 ? ' cal-tag-sin-peso' : '';
+    const avisoSinPeso = marcaSinPeso ? ' · ' + fmt(sinPeso) + ' OT sin peso cargado' : '';
+    const campo = clase === 'cal-ini' ? 'inicial' : 'programado';
+    const batiplane = claseBadge.endsWith('-bat');
+    const alerta = _pendFundirAlertaVencida(vencidas, fechas, tituloBadge, { campo, batiplane });
+    return `<div class="cal-badge ${claseBadge}${marca}${marcaSinPeso}" title="${tituloBadge}${aviso}${avisoSinPeso}">${fmt(ots)} ${unidad} &middot; ${fmtKg(kg)}${alerta}</div>`;
+  };
+  const vencidasBat = seg.batVencidas || 0;
+  const sinPesoBat = seg.batSinPeso || 0;
+  return badge(seg.ots - seg.batOts, seg.kg - seg.batKg, clase, titulo,
+    (seg.vencidas || 0) - vencidasBat, (seg.sinPeso || 0) - sinPesoBat)
+    + badge(seg.batOts, seg.batKg, clase + '-bat', titulo + ' (Batiplane)', vencidasBat, sinPesoBat);
 }
 // Normaliza la forma cruda que trae la API ({ots, kg_pendientes, batiplane:{ots,kg_pendientes}})
 // a la forma acumulable {ots, kg, batOts, batKg} que usan las sumas por semana/mes.
@@ -217,38 +584,946 @@ function _pendFundirCalNormSeg(seg) {
     ots: (seg && seg.ots) || 0, kg: (seg && seg.kg_pendientes) || 0,
     batOts: (seg && seg.batiplane && seg.batiplane.ots) || 0,
     batKg: (seg && seg.batiplane && seg.batiplane.kg_pendientes) || 0,
+    vencidas: seg?.vencidas || 0, batVencidas: seg?.batiplane?.vencidas || 0,
+    sinPeso: seg?.ots_sin_peso || 0, batSinPeso: seg?.batiplane?.ots_sin_peso || 0,
   };
+}
+
+// Fin de semana/feriado/puente por fecha, cacheado por año completo (ver
+// /api/calendario/dias). null mientras se está cargando ese año; si falla,
+// queda sin clasificar (el calendario sigue funcionando, solo sin pintar
+// fines de semana/feriados).
+let _pendFundirFeriadosCache = {}; // año -> {fecha: 'habil'|'finde'|'feriado'|'puente'}
+
+async function _pendFundirAsegurarFeriados(año, onListo) {
+  if (_pendFundirFeriadosCache[año]) return _pendFundirFeriadosCache[año];
+  try {
+    const data = await api('/api/calendario/dias?' + _pendFundirQS({ desde: año + '-01-01', hasta: año + '-12-31' }));
+    _pendFundirFeriadosCache[año] = data;
+    if (onListo) onListo();
+    return data;
+  } catch (e) { return null; }
+}
+
+function _pendFundirClaseDia(tipo) {
+  return tipo === 'finde' || tipo === 'feriado' ? ' cal-num-nolaborable' : tipo === 'puente' ? ' cal-num-puente' : '';
+}
+
+// 'habil' si no hay datos todavía para ese año -- nunca bloquea el render
+// por una clasificación que no llegó, aunque pueda tardar en corregirse
+// cuando sí llegue (ver _pendFundirAsegurarFeriados -> onListo, que fuerza
+// un segundo render).
+function _pendFundirEsHabil(fechaStr) {
+  const feriados = _pendFundirFeriadosCache[parseInt(fechaStr.slice(0, 4), 10)];
+  if (!feriados) return true;
+  const tipo = feriados[fechaStr] && feriados[fechaStr].tipo;
+  return tipo !== 'feriado' && tipo !== 'puente' && tipo !== 'finde';
+}
+
+// No se puede fundir un día no laborable -- lo que estaba previsto para ese
+// día (feriado, fin de semana o puente) se muestra en el próximo día hábil,
+// pedido explícito del usuario (si no, el calendario mostraría producción
+// "programada" para un día en que el taller no abre). Tampoco se puede
+// fundir en el pasado: una fecha vencida (de cualquier antigüedad) arranca
+// corriéndose a HOY -- pedido explícito del usuario ("las vencidas deberían
+// aparecer en los próximos días hábiles, moviéndolas hacia adelante para
+// tenerlas a vista") -- y desde ahí sigue el mismo criterio de día hábil.
+// Esto también es lo que hace que _pendFundirKgPorFechaYVencido ya no
+// necesite sumar "vencido" aparte: al estar agrupado por esta misma fecha
+// efectiva, ese kg ya cae directo en el bucket de hoy (o el próximo día
+// hábil), ni un día antes ni un día después.
+function _pendFundirProximoHabil(fechaStr) {
+  const hoyStr = _fechaISO(new Date());
+  let f = fechaStr < hoyStr ? hoyStr : fechaStr;
+  for (let i = 0; i < 14 && !_pendFundirEsHabil(f); i++) {
+    const [y, m, d] = f.split('-').map(Number);
+    f = _fechaISO(new Date(y, m - 1, d + 1));
+  }
+  return f;
+}
+
+// Inverso de _pendFundirProximoHabil: qué fechas literales corrieron SU
+// producción a `fechaEfectiva` (ella misma, si es hábil, más los días no
+// laborables inmediatamente anteriores) -- para que al tocar una celda del
+// calendario el detalle traiga también las OT de esos días, no solo las de
+// la fecha literal de la celda.
+function _pendFundirFechasQueMapeanA(fechaEfectiva) {
+  const fechas = [fechaEfectiva];
+  let f = fechaEfectiva;
+  for (let i = 0; i < 14; i++) {
+    const [y, m, d] = f.split('-').map(Number);
+    const anterior = _fechaISO(new Date(y, m - 1, d - 1));
+    if (_pendFundirEsHabil(anterior)) break;
+    fechas.push(anterior);
+    f = anterior;
+  }
+  // Si esta celda es la que absorbe lo vencido (el destino de _pendFundirProximoHabil(hoy)),
+  // también le corresponden TODAS las fechas pasadas con algo pendiente --
+  // a diferencia del corrimiento por no laborable (puro cálculo de
+  // calendario), esto depende de qué fechas existen de verdad en los datos
+  // cargados, así que se recorren en vez de caminarlas día por día.
+  const hoyStr = _fechaISO(new Date());
+  if (fechaEfectiva === _pendFundirProximoHabil(hoyStr)) {
+    for (const d of (_pendFundirCalData.dias || [])) {
+      if (d.fecha < hoyStr && !fechas.includes(d.fecha)) fechas.push(d.fecha);
+    }
+  }
+  return fechas;
+}
+
+function _pendFundirSegVacioRaw() {
+  return {
+    ots: 0, kg_pendientes: 0, vencidas: 0, ots_sin_peso: 0,
+    batiplane: { ots: 0, kg_pendientes: 0, vencidas: 0, ots_sin_peso: 0 },
+  };
+}
+function _pendFundirSumarSegRaw(a, b, vencida) {
+  if (!b) return a;
+  a.ots += b.ots || 0;
+  a.kg_pendientes += b.kg_pendientes || 0;
+  a.batiplane.ots += (b.batiplane && b.batiplane.ots) || 0;
+  a.batiplane.kg_pendientes += (b.batiplane && b.batiplane.kg_pendientes) || 0;
+  a.ots_sin_peso += b.ots_sin_peso || 0;
+  a.batiplane.ots_sin_peso += b.batiplane?.ots_sin_peso || 0;
+  if (vencida) {
+    a.vencidas += b.ots || 0;
+    a.batiplane.vencidas += b.batiplane?.ots || 0;
+  }
+  return a;
+}
+
+// Agrupa los días crudos de la API por fecha EFECTIVA (ver _pendFundirProximoHabil)
+// en vez de por fecha literal -- dos días que caen en el mismo feriado/fin de
+// semana se funden en la misma celda del próximo día hábil. Sin feriados
+// cargados todavía para el/los año(s) que toca, usa la fecha literal (se
+// corrige solo apenas lleguen, vía el mismo onListo que repinta colores).
+// Fundido NO se corre (pedido explícito del usuario: "los fundidos no es
+// necesario correrlos") -- ya se fundió en su fecha real, correrlo no
+// cambia nada que haya que accionar, a diferencia de Inicial/Programado
+// (lo que todavía falta fundir). El campo queda en el objeto (siempre
+// vacío) para no romper los lugares que esperan esa forma; quien necesite
+// el Fundido real usa _pendFundirFundidoPorFechaLiteral.
+function _pendFundirAgruparPorFechaEfectiva(dias, porVencimiento = false) {
+  const hoy = _fechaISO(new Date());
+  const porFecha = new Map();
+  for (const d of (dias || [])) {
+    const fecha = porVencimiento ? d.fecha : _pendFundirProximoHabil(d.fecha);
+    if (!porFecha.has(fecha)) {
+      porFecha.set(fecha, { fecha, inicial: _pendFundirSegVacioRaw(), programado: _pendFundirSegVacioRaw(), fundido: _pendFundirSegVacioRaw() });
+    }
+    const acc = porFecha.get(fecha);
+    const vencida = d.fecha < hoy;
+    _pendFundirSumarSegRaw(acc.inicial, d.inicial, vencida);
+    _pendFundirSumarSegRaw(acc.programado, d.programado, vencida);
+  }
+  return porFecha;
+}
+
+// Mismo mapeo que _ESTADO_A_CAMPO en el backend (main.py): O/C (Impreso/
+// Confirmado) son pre-fundición igual que I/P y cuentan como "programado".
+// null = cualquier otro código (incluido F, ya fundido) -- no tiene bolsillo
+// de ORIGEN propio en el calendario (ver _pendFundirMovimientosEfectivos,
+// que a estos los suma igual del lado del destino, pero nunca resta de
+// ningún día).
+function _pendFundirCampoDeEstado(cod) {
+  if (cod === 'I') return 'inicial';
+  if (cod === 'P' || cod === 'O' || cod === 'C') return 'programado';
+  return null;
+}
+
+// Partes que la secuencia asigna a cada colada, con su fecha de origen.
+function _pendFundirMovimientosEfectivos(secuencia) {
+  const hoy = _fechaISO(new Date());
+  const movs = [];
+  for (const ciclo of (secuencia || [])) {
+    for (const div of ciclo.divisiones) {
+      for (const p of div.partes) {
+        const r = p.row;
+        const campo = _pendFundirCampoDeEstado(r.ot_estado_cod);
+        movs.push({
+          otId: r.ot_id, campo, kg: p.kg || 0, sinPeso: p.kg == null, piezas: p.piezas, row: r,
+          esBat: String(r.códigocliente || '').toUpperCase() === 'BA3',
+          vencida: !!r.fecha_entrega && r.fecha_entrega.slice(0, 10) < hoy,
+          fechaOrigen: _pendFundirProximoHabil(r.fecha_entrega),
+          fechaDestino: ciclo.fechaColada,
+        });
+      }
+    }
+  }
+  return movs;
+}
+
+function _pendFundirOtIdsClaimedPorSecuencia() {
+  return new Set(_pendFundirMovimientosEfectivos(_pendFundirSecuenciaColadas).map(m => m.otId));
+}
+
+// Los días de colada muestran solo su carga sugerida. Las restas al saldo de
+// origen se calculan aparte para que no modifiquen la carga de otra colada.
+function _pendFundirMoverPorFechaEfectiva(porFecha, secuencia) {
+  const restadosPorFecha = new Map();
+  const coladasPorFecha = new Map();
+  for (const m of _pendFundirMovimientosEfectivos(secuencia)) {
+    const origen = porFecha.get(m.fechaOrigen)?.[m.campo];
+    if (origen) {
+      let restados = restadosPorFecha.get(m.fechaOrigen);
+      if (!restados) restadosPorFecha.set(m.fechaOrigen, restados = new Set());
+      const primeraParte = !restados.has(m.otId);
+      const cuenta = primeraParte ? 1 : 0;
+      restados.add(m.otId);
+      const seg = origen.batiplane;
+      const restoOts = Math.max(0, origen.ots - seg.ots - (m.esBat ? 0 : cuenta));
+      const restoKg = Math.max(0, origen.kg_pendientes - seg.kg_pendientes - (m.esBat ? 0 : m.kg));
+      if (m.esBat) {
+        seg.ots = Math.max(0, seg.ots - cuenta);
+        seg.kg_pendientes = Math.max(0, seg.kg_pendientes - m.kg);
+      }
+      for (const [campo, aplica] of [['vencidas', m.vencida], ['ots_sin_peso', m.sinPeso]]) {
+        const descuento = aplica ? cuenta : 0;
+        const resto = Math.min(restoOts, Math.max(0, origen[campo] - seg[campo] - (m.esBat ? 0 : descuento)));
+        seg[campo] = Math.min(seg.ots, Math.max(0, seg[campo] - (m.esBat ? descuento : 0)));
+        origen[campo] = resto + seg[campo];
+      }
+      origen.ots = restoOts + seg.ots;
+      origen.kg_pendientes = restoKg + seg.kg_pendientes;
+    }
+
+    if (!coladasPorFecha.has(m.fechaDestino)) {
+      coladasPorFecha.set(m.fechaDestino, {
+        dia: { fecha: m.fechaDestino, inicial: _pendFundirSegVacioRaw(), programado: _pendFundirSegVacioRaw() },
+        ots: new Set(),
+      });
+    }
+    const { dia, ots } = coladasPorFecha.get(m.fechaDestino);
+    const seg = dia[m.campo];
+    if (!ots.has(m.otId)) {
+      seg.ots += 1;
+      if (m.esBat) seg.batiplane.ots += 1;
+      if (m.vencida) {
+        seg.vencidas += 1;
+        if (m.esBat) seg.batiplane.vencidas += 1;
+      }
+      if (m.sinPeso) {
+        seg.ots_sin_peso += 1;
+        if (m.esBat) seg.batiplane.ots_sin_peso += 1;
+      }
+      ots.add(m.otId);
+    }
+    seg.kg_pendientes += m.kg;
+    if (m.esBat) seg.batiplane.kg_pendientes += m.kg;
+  }
+  for (const [fecha, { dia }] of coladasPorFecha) porFecha.set(fecha, dia);
+  return porFecha;
+}
+
+// Fundido por fecha LITERAL (sin correr) -- el backend ya agrupa `dias` por
+// fecha única, así que es un mapeo directo 1:1.
+function _pendFundirFundidoPorFechaLiteral(dias) {
+  const m = new Map();
+  for (const d of (dias || [])) m.set(d.fecha, d.fundido);
+  return m;
+}
+
+// 1 campaña (3 hornos, _pendFundirCampanaKg() kg) cuesta 2 días de taller
+// (preparar + fundir), sin solapar -- usado por _pendFundirSimularSemanas y
+// _pendFundirCapacidadSemanal para saber cuántas campañas entran por semana
+// según los días de fundición configurados.
+const _PEND_FUNDIR_DIAS_POR_CAMPANA = 2;
+const _PEND_FUNDIR_DIAS_HABILES_SEMANA = 5;
+
+// Kg que produce el horno hoy (y por lo tanto el tamaño de "campaña",
+// _pendFundirCampanaKg = 3x esto) -- index.html es quien lo edita (input de
+// "Kg que produce el horno hoy", ver _cargarHornoKg/guardarHornoKg) y avisa
+// acá con _pendFundirSetHornoKg; kiosk.html solo lo lee (fetch propio a
+// /api/horno/kg al arrancar). null hasta que alguno de los dos lo cargue =
+// usar el default, igual criterio que index.html tenía antes en _hornoKg().
+const _PEND_FUNDIR_HORNO_KG_DEFECTO = 1100;
+let _pendFundirHornoKg = null;
+function _pendFundirSetHornoKg(kg) { _pendFundirHornoKg = kg; }
+function _pendFundirHornoKgValor() { const v = Number(_pendFundirHornoKg); return v > 0 ? v : _PEND_FUNDIR_HORNO_KG_DEFECTO; }
+function _pendFundirCampanaKg() { return _pendFundirHornoKgValor() * 3; }
+
+// Umbral para considerar una franja de _agruparPorMaterial "completa" en
+// _pendFundirCargarSecuenciaColadas (pedido explícito del usuario: "los 3
+// grupos tengan al menos 950kg cada uno", de una franja de ~1000kg) --
+// proporcional a _pendFundirHornoKgValor(), no un número fijo, para que
+// siga teniendo sentido si cambia "Kg que produce el horno hoy".
+const _PEND_FUNDIR_UMBRAL_FRANJA = 0.95;
+
+// Días por semana realmente dedicados a fundir (pedido explícito del
+// usuario, "para poder elegir cómo organizar los kg") -- mismo patrón que
+// el horno kg: valor único para toda la planta (GET/POST /api/fundicion/dias_semana),
+// index.html lo edita (casilla debajo del calendario) y avisa acá con
+// _pendFundirSetDiasFundicionSemana; kiosk.html solo lo lee. Determina
+// cuántas fundiciones entran por semana en el plan semanal (_pendFundirSimularSemanas)
+// antes de que el resto se corra a la semana siguiente y se marque esa
+// semana como atrasada.
+const _PEND_FUNDIR_DIAS_FUNDICION_DEFECTO = 5;
+let _pendFundirDiasFundicionSemana = null;
+function _pendFundirSetDiasFundicionSemana(dias) { _pendFundirDiasFundicionSemana = dias; }
+function _pendFundirDiasFundicionSemanaValor() { const v = Number(_pendFundirDiasFundicionSemana); return v > 0 ? v : _PEND_FUNDIR_DIAS_FUNDICION_DEFECTO; }
+// Fundiciones que entran por semana con esa cantidad de días -- 1 campaña
+// cuesta _PEND_FUNDIR_DIAS_POR_CAMPANA (2) días de taller, sin solapar.
+function _pendFundirCapacidadSemanal() {
+  const dias = Math.min(_pendFundirDiasFundicionSemanaValor(), _PEND_FUNDIR_DIAS_HABILES_SEMANA);
+  return Math.floor(dias / _PEND_FUNDIR_DIAS_POR_CAMPANA);
+}
+
+function _pendFundirMesesLabel(m) {
+  if (m === 1) return 'Este mes';
+  const now = new Date();
+  const desde = new Date(now.getFullYear(), now.getMonth() - m + 1, 1);
+  return _CAL_MESES[desde.getMonth()].slice(0, 3) + ' ' + desde.getFullYear() + ' — Hoy';
+}
+
+// Piezas que todavía faltan de esa fila de Vencidos/Próximos/Entregados:
+// pedida - lo ya hecho. "Lo ya hecho" depende de la tabla -- en
+// vencidos/próximos es lo neto producido (lo que ya no hace falta fundir),
+// en entregados es lo entregado (lo que falta para completar el despacho).
+// Separado de _pendFundirPendienteKgFila (que lo multiplica por el peso de
+// la pieza) porque _partirEnDivisiones necesita las piezas ENTERAS, no el kg
+// continuo -- una OT no se corta a la mitad de una pieza.
+function _pendFundirPiezasPendientesFila(r, key) {
+  const ped = r.cantidadpedida || 0;
+  const hecho = key === 'entregados'
+    ? (r.tot_entregada || 0)
+    : Math.max(0, (r.tot_producida || 0) - (r.tot_rechazada || 0));
+  return Math.max(0, ped - hecho);
+}
+
+// Kg que todavía faltan de esa fila: piezas pendientes * peso de la pieza.
+// null si la pieza no tiene peso cargado (kg-miss).
+function _pendFundirPendienteKgFila(r, key) {
+  if (!r.peso_kg) return null;
+  return _pendFundirPiezasPendientesFila(r, key) * r.peso_kg;
+}
+
+// Agrupa las OTs (en el orden que trae la API) en divisiones de
+// _pendFundirCampanaKg() kg. Una OT que cae justo en el límite NO se
+// duplica en dos filas -- se muestra una sola vez, con mitad de cada color
+// en la fila, con lo que le falta a la campaña actual (kgCierra) y lo que
+// abre la siguiente (kgAbre). La banda de una OT sin partir es la que ya
+// estaba abierta ANTES de sumar su kg -- no la que cierra al sumarlo -- para
+// que una OT que completa un múltiplo exacto de 3000 quede adentro de esa
+// campaña en vez de arrancar sola la siguiente.
+function _agruparEnCampanas(rows, key) {
+  const tam = _pendFundirCampanaKg();
+  let acum = 0;
+  const filas = [];
+  for (const r of rows) {
+    const kgTotal = _pendFundirPendienteKgFila(r, key);
+    const bandaInicio = Math.floor(acum / tam);
+    if (kgTotal == null || kgTotal <= 0) {
+      filas.push({ row: r, kg: kgTotal, banda: bandaInicio, banda2: null });
+      continue;
+    }
+    const acumDespues = acum + kgTotal;
+    const bandaFin = Math.floor((acumDespues - 0.005) / tam);
+    if (bandaFin > bandaInicio) {
+      const kgCierra = (bandaInicio + 1) * tam - acum;
+      filas.push({ row: r, kg: kgTotal, banda: bandaInicio, banda2: bandaFin, kgCierra, kgAbre: kgTotal - kgCierra });
+    } else {
+      filas.push({ row: r, kg: kgTotal, banda: bandaInicio, banda2: null });
+    }
+    acum = acumDespues;
+  }
+  // Columna "Campaña" (rowspan, el TOTAL de la división) separada de la
+  // columna "Kg" (por fila, sin merge). Una fila partida cierra el grupo en
+  // curso con kgCierra (su rowspan la incluye) y kgAbre queda pendiente
+  // para sumarse al total del próximo grupo apenas arranca.
+  const grupos = [];
+  let totalCampanas = 0;
+  let pendienteAbre = 0;
+  for (let i = 0; i < filas.length; i++) {
+    const f = filas[i];
+    totalCampanas = Math.max(totalCampanas, f.banda + 1, (f.banda2 != null ? f.banda2 : f.banda) + 1);
+    const g = grupos.length ? grupos[grupos.length - 1] : null;
+    const kgEstaFila = f.banda2 != null ? f.kgCierra : (f.kg || 0);
+    if (g && g.banda === f.banda) {
+      g.filas++;
+      g.kg += kgEstaFila;
+    } else {
+      grupos.push({ banda: f.banda, filas: 1, kg: kgEstaFila + pendienteAbre, inicio: i });
+      pendienteAbre = 0;
+    }
+    if (f.banda2 != null) pendienteAbre = f.kgAbre;
+  }
+  return { filas, grupos, totalCampanas };
+}
+
+// ── Agrupamiento "por materiales" (Vencidos/Próximos, y ahora la secuencia de
+// coladas sugeridas del calendario) -- movido acá desde index.html para que
+// kiosk.html también lo tenga: la secuencia de coladas sugeridas necesita el
+// mismo agrupamiento por horno (nodulares en uno, grises en otro, ver
+// _PEND_FUNDIR_GRUPOS) que ya usa esa vista, pedido explícito del usuario
+// ("esa lógica ya existe"). _hornoKg()/_pendienteKg() de index.html pasan a
+// ser _pendFundirHornoKgValor()/_pendFundirPendienteKgFila() acá.
+function _dashGrupoMaterial(r) {
+  const cod = r.codigo_material == null ? '' : String(r.codigo_material).trim();
+  const gi = _PEND_FUNDIR_GRUPOS.findIndex(codigos => codigos.includes(cod));
+  return gi >= 0 ? gi : _PEND_FUNDIR_GRUPOS.length;
+}
+
+// Color de la celda de cada division en la vista "por materiales". Cada grupo
+// de materiales tiene un tono PRIMARIO propio (mismo orden que
+// _PEND_FUNDIR_GRUPOS, y uno mas para "Otros materiales") y adentro de ese tono
+// la variacion sale de CUALES de sus materiales estan presentes: el tono se
+// corre segun la posicion promedio de los presentes dentro del grupo y la
+// intensidad sube con la cantidad de materiales presentes (_tintaGrupoMaterial;
+// es una capa de color sobre --surface2, asi la celda sigue siendo opaca, ver
+// _campanaCellHtml en index.html). El grupo 2 · 1/2 es la excepcion: va en
+// amarillos OSCUROS (y letras blancas), uno para el 2, otro para el 1/2 y uno
+// intermedio si estan los dos (_estiloDivisionMaterial). Cada estilo trae
+// también `linea`: el color solido con el que se dibuja la linea gruesa que
+// CIERRA esa division.
+const _GRUPO_AMARILLO = _PEND_FUNDIR_GRUPOS.findIndex(g => g.includes('2')); // el grupo 2 · 1/2
+const _MATERIAL_GRUPO_HUE = [135, 45, 280, 215]; // verde (5·1·3·7), amarillo (2·1/2), violeta, gris azulado (otros)
+
+function _tintaGrupoMaterial(gi, materiales) {
+  const codigos = _PEND_FUNDIR_GRUPOS[gi] || [];
+  const pos = materiales.map(m => codigos.indexOf(String(m))).filter(i => i >= 0);
+  const base = _MATERIAL_GRUPO_HUE[Math.min(gi, _MATERIAL_GRUPO_HUE.length - 1)];
+  const sat = gi >= _PEND_FUNDIR_GRUPOS.length ? 12 : 60;
+  const media = pos.length ? pos.reduce((a, c) => a + c, 0) / pos.length : 0;
+  const hue = Math.round(base + (media - (codigos.length - 1) / 2) * 16);
+  const alpha = Math.min(0.5, 0.2 + 0.07 * Math.max(0, pos.length - 1));
+  const c = 'hsla(' + hue + ',' + sat + '%,50%,' + alpha.toFixed(2) + ')';
+  return { fondo: 'linear-gradient(' + c + ',' + c + '),var(--surface2)', linea: 'hsl(' + hue + ',' + sat + '%,45%)' };
+}
+
+// Fondo, color de texto (null = el de siempre) y color de la linea de cierre de
+// la celda de una division. Amarillos con luminosidad 24%: dejan legible el
+// texto blanco (contraste > 5:1 en los tres tonos).
+function _estiloDivisionMaterial(gi, materiales) {
+  const tiene2 = materiales.includes('2');
+  const tiene12 = materiales.includes('1/2');
+  // Amarillo = la division es del grupo 2 · 1/2. Un 1/2 que se acomodo en una
+  // division de 5 · 1 · 3 · 7 (ver _MATERIAL_FLEXIBLE) no la vuelve amarilla.
+  if (gi === _GRUPO_AMARILLO) {
+    const hue = tiene2 && tiene12 ? 44 : tiene2 ? 50 : 38;
+    return { fondo: 'hsl(' + hue + ',100%,24%)', texto: '#fff', linea: 'hsl(' + hue + ',100%,38%)' };
+  }
+  const t = _tintaGrupoMaterial(gi, materiales);
+  return { fondo: t.fondo, texto: null, linea: t.linea };
+}
+
+// Material FLEXIBLE: el 1/2 se puede acomodar tanto con su grupo (2 · 1/2) como
+// con 5 · 1 · 3 · 7. Sus filas no van a un grupo fijo: cada una se pone en el
+// candidato (el primero de la lista es su grupo de siempre, y gana los empates)
+// donde quede en la division MAS urgente -- asi una OT que vence manana no queda
+// esperando en un grupo con poco kg, ni termina abajo de todo. El indice del
+// candidato es la posicion del grupo en _PEND_FUNDIR_GRUPOS.
+const _MATERIAL_FLEXIBLE = { '1/2': [1, 0] };
+
+// Fecha de entrega mas urgente de la division donde caeria la fila `r` si se
+// suma a `rs` (las filas del grupo, en orden de fecha), contando en el mismo
+// orden y con el mismo criterio que _partirEnDivisiones: la division que le toca
+// segun los kg acumulados de las filas con fecha anterior o igual, y de esa
+// division la fila mas antigua que la toque (incluso una que se derrama desde la
+// anterior). Si es la primera de su division, su propia fecha.
+function _urgenciaSiEntra(rs, r, key) {
+  const fechaR = r.fecha_entrega || '9999-12-31';
+  const previas = [];
+  let acum = 0;
+  for (const x of rs) {
+    const fx = x.fecha_entrega || '9999-12-31';
+    if (fx > fechaR) break;
+    const kg = _pendFundirPendienteKgFila(x, key) || 0;
+    previas.push({ ini: acum, kg, fecha: fx });
+    acum += kg;
+  }
+  const tam = _pendFundirHornoKgValor();
+  const div = Math.floor(acum / tam);
+  const desde = div * tam, hasta = (div + 1) * tam;
+  for (const x of previas) {
+    const toca = x.kg > 0 ? (x.ini < hasta && x.ini + x.kg > desde) : Math.floor(x.ini / tam) === div;
+    if (toca) return x.fecha;
+  }
+  return fechaR;
+}
+
+// Reparte lo que falta de cada fila entre divisiones de `tam` kg, en el orden
+// dado. Una fila que cruza un limite se parte en tantas partes como divisiones
+// toque (a diferencia de _agruparEnCampanas, que la deja en una sola fila de
+// dos colores): en esta vista las divisiones se reordenan y pueden terminar
+// lejos una de otra, asi que cada parte tiene que poder ir a su division. Sin
+// peso cargado (kg null) o ya cubierta (0): una sola parte, en la division donde
+// cae, sin sumar kg.
+//
+// El corte entre dos partes cae siempre en un número ENTERO de piezas
+// (pedido explícito del usuario: "dividirla por el múltiplo del peso de las
+// piezas", nunca a mitad de una pieza) -- por eso ninguna división puede
+// terminar pasándose de `tam` para "completarla": si no entra ni una pieza
+// más en lo que queda de la división actual, esa división se cierra ahí
+// (puede quedar un poco por debajo de `tam`) y la pieza arranca una
+// división nueva y fresca. Única excepción, rarísima: una pieza más pesada
+// que `tam` ella sola -- ahí no hay forma de no pasarse, se fuerza 1 pieza
+// en esa división.
+//
+// Antes de cerrar una división con capacidad sin usar (pedido explícito del
+// usuario: "optimizar el reparto para llegar a completar los 1000kg"), se
+// busca entre las filas MENOS urgentes (las que todavía no tuvieron su
+// turno) la que mejor aprovecha ese huequito sin pasarse (_mejorRelleno,
+// maximiza el kg que entra entero). La fila que no entraba no pierde su
+// lugar: su pieza arranca la división siguiente exactamente igual que si no
+// hubiera relleno -- lo único que cambia es que ese hueco, antes
+// desperdiciado, ahora lo cubre una fila que de otro modo iba a esperar más
+// turnos. Por eso una fila puede terminar con tramos en MÁS de una división
+// no consecutiva (parte donada temprano + su propio turno más tarde): los
+// tramos se guardan en el orden en que se generan, que siempre es ascendente
+// en división, así que "parte i/n" sigue significando lo mismo.
+function _partirEnDivisiones(rows, key, tam) {
+  const n = rows.length;
+  const piezasDisp = new Array(n);
+  const pesoPieza = new Array(n);
+  const esVacia = new Array(n);
+  const tramosPorFila = Array.from({ length: n }, () => []);
+  for (let j = 0; j < n; j++) {
+    const r = rows[j];
+    const piezas = _pendFundirPiezasPendientesFila(r, key);
+    const kgTotal = _pendFundirPendienteKgFila(r, key);
+    if (kgTotal == null || kgTotal <= 0 || piezas <= 0) {
+      esVacia[j] = true; piezasDisp[j] = 0; pesoPieza[j] = 0;
+    } else {
+      esVacia[j] = false; piezasDisp[j] = piezas; pesoPieza[j] = r.peso_kg;
+    }
+  }
+
+  function mejorRelleno(desde, cabe) {
+    let mejor = -1, mejorKg = 0;
+    for (let k = desde; k < n; k++) {
+      if (piezasDisp[k] <= 0 || pesoPieza[k] > cabe + 0.005) continue;
+      const piezasAca = Math.min(piezasDisp[k], Math.floor((cabe + 0.005) / pesoPieza[k]));
+      const kgAca = piezasAca * pesoPieza[k];
+      if (kgAca > mejorKg) { mejor = k; mejorKg = kgAca; }
+    }
+    return mejor;
+  }
+
+  const partes = [];
+  let acum = 0;
+  for (let j = 0; j < n; j++) {
+    if (esVacia[j]) {
+      partes.push({ row: rows[j], kg: _pendFundirPendienteKgFila(rows[j], key), piezas: _pendFundirPiezasPendientesFila(rows[j], key), div: Math.floor(acum / tam), i: 1, n: 1 });
+      continue;
+    }
+    if (piezasDisp[j] <= 0) {
+      // Ya se cubrió entera como relleno del hueco de una fila anterior --
+      // sus tramos ya quedaron guardados en el momento de donar.
+      const tramos = tramosPorFila[j];
+      tramos.forEach((t, k) => partes.push({ row: rows[j], kg: t.kg, piezas: t.piezas, div: t.div, i: k + 1, n: tramos.length }));
+      continue;
+    }
+    let cursor = acum;
+    while (piezasDisp[j] > 0) {
+      const div = Math.floor(cursor / tam);
+      const inicioDiv = div * tam;
+      const cabe = (div + 1) * tam - cursor;
+      let piezasAca = Math.floor((cabe + 0.005) / pesoPieza[j]);
+      if (piezasAca <= 0) {
+        if (cursor <= inicioDiv + 0.005) {
+          // Pieza más pesada que una división entera -- no hay forma de
+          // evitar pasarse, se fuerza 1 sola pieza acá.
+          piezasAca = 1;
+        } else {
+          const donante = mejorRelleno(j + 1, cabe);
+          if (donante < 0) {
+            // Nadie de los que quedan entra en lo que sobra -- se cierra
+            // (puede quedar por debajo de `tam`) y la siguiente arranca una
+            // división nueva.
+            cursor = (div + 1) * tam;
+            continue;
+          }
+          const piezasDon = Math.min(piezasDisp[donante], Math.floor((cabe + 0.005) / pesoPieza[donante]));
+          const kgDon = piezasDon * pesoPieza[donante];
+          tramosPorFila[donante].push({ div, kg: kgDon, piezas: piezasDon });
+          piezasDisp[donante] -= piezasDon;
+          cursor += kgDon;
+          continue;
+        }
+      }
+      piezasAca = Math.min(piezasAca, piezasDisp[j]);
+      const kgAca = piezasAca * pesoPieza[j];
+      tramosPorFila[j].push({ div: Math.floor(cursor / tam), kg: kgAca, piezas: piezasAca });
+      cursor += kgAca;
+      piezasDisp[j] -= piezasAca;
+    }
+    // `cursor`, no `acum + kgTotal`: si esta fila (o un relleno donado en su
+    // hueco) cerró alguna división antes de tiempo, esa capacidad quedó sin
+    // usar -- `cursor` ya la salteó, pero `acum + kgTotal` la ignoraría y la
+    // fila siguiente creería que ahí sigue habiendo lugar, apilando de más
+    // en una división que en los hechos ya se cerró.
+    acum = cursor;
+    const tramos = tramosPorFila[j];
+    tramos.forEach((t, k) => partes.push({ row: rows[j], kg: t.kg, piezas: t.piezas, div: t.div, i: k + 1, n: tramos.length }));
+  }
+  return partes;
+}
+
+function _agruparPorMaterial(rows, key) {
+  const nGrupos = _PEND_FUNDIR_GRUPOS.length;
+  const porGrupo = Array.from({ length: nGrupos + 1 }, () => []);
+  const flexibles = [];
+  for (const r of rows) {
+    if (_MATERIAL_FLEXIBLE[String(r.codigo_material == null ? '' : r.codigo_material).trim()]) flexibles.push(r);
+    else porGrupo[_dashGrupoMaterial(r)].push(r);
+  }
+  // Los flexibles, de la fecha mas cercana a la mas lejana: cada uno elige grupo
+  // viendo lo que ya se acomodo antes (la lista del grupo se mantiene por fecha).
+  flexibles.sort((a, b) => ((a.fecha_entrega || '9999') < (b.fecha_entrega || '9999') ? -1 : (a.fecha_entrega || '9999') > (b.fecha_entrega || '9999') ? 1 : 0));
+  for (const r of flexibles) {
+    const cands = _MATERIAL_FLEXIBLE[String(r.codigo_material).trim()];
+    let mejor = null;
+    for (const gi of cands) {
+      const urg = _urgenciaSiEntra(porGrupo[gi], r, key);
+      if (mejor === null || urg < mejor.urg) mejor = { gi, urg };
+    }
+    const lista = porGrupo[mejor.gi];
+    const fr = r.fecha_entrega || '9999-12-31';
+    let pos = lista.length;
+    while (pos > 0 && (lista[pos - 1].fecha_entrega || '9999-12-31') > fr) pos--;
+    lista.splice(pos, 0, r);
+  }
+
+  // 1) divisiones de cada grupo, con su fecha de entrega mas urgente
+  const divisiones = [];
+  porGrupo.forEach((rs, gi) => {
+    if (!rs.length) return;
+    const porDiv = new Map();
+    for (const p of _partirEnDivisiones(rs, key, _pendFundirHornoKgValor())) {
+      if (!porDiv.has(p.div)) porDiv.set(p.div, []);
+      porDiv.get(p.div).push(p);
+    }
+    for (const [div, partes] of porDiv) {
+      const fechas = partes.map(p => p.row.fecha_entrega).filter(Boolean).sort();
+      divisiones.push({
+        gi, div, partes,
+        urg: fechas.length ? fechas[0] : '9999-12-31',
+        kg: partes.reduce((s, p) => s + (p.kg || 0), 0),
+      });
+    }
+  });
+  // 2) orden global por esa fecha (empate: orden de los grupos, y dentro de un
+  // grupo, el orden de sus divisiones)
+  divisiones.sort((a, b) => (a.urg < b.urg ? -1 : a.urg > b.urg ? 1 : (a.gi - b.gi) || (a.div - b.div)));
+
+  // 3) Una fila que cruza el limite de una division va SIEMPRE partida: una fila
+  // por parte, cada una en su division con su kg y la etiqueta "parte i/n" (no se
+  // junta en una sola fila de dos colores como en campañas -- aca las divisiones
+  // se reordenan y pueden quedar lejos una de otra).
+  const filas = [], grupos = [];
+  divisiones.forEach((d, k) => {
+    const inicio = filas.length;
+    for (const p of d.partes) {
+      filas.push({ row: p.row, kg: p.kg, piezas: p.piezas, banda: k, banda2: null, parte: p.n > 1 ? p.i + '/' + p.n : null });
+    }
+    // Materiales que tiene la division (los de la columna Material de sus
+    // filas), en orden numerico: se ve en la propia celda de la division, ver
+    // _campanaCellHtml en index.html.
+    const materiales = [...new Set(d.partes.map(p => p.row.codigo_material).filter(c => c != null && c !== '').map(String))]
+      .sort((a, b) => (parseFloat(a) || 0) - (parseFloat(b) || 0) || (a < b ? -1 : a > b ? 1 : 0));
+    const estilo = _estiloDivisionMaterial(d.gi, materiales);
+    // gi/urg (grupo de material e fecha mas urgente de ESTA division, antes
+    // de que el orden global los mezcle) -- los necesita _pendFundirCargarSecuenciaColadas
+    // para repartir por horno en vez de por posicion en la lista plana.
+    grupos.push({ banda: k, filas: filas.length - inicio, kg: d.kg, inicio, materiales, fondo: estilo.fondo, colorTexto: estilo.texto, linea: estilo.linea, gi: d.gi, urg: d.urg });
+  });
+  return { filas, grupos, totalCampanas: divisiones.length };
+}
+
+// Fundiciones de la fila, con la misma precisión para ambos modos.
+function _pendFundirFmtNecesarias(n) {
+  return Number(n).toLocaleString('es-AR', { minimumFractionDigits: 0, maximumFractionDigits: 1 });
+}
+
+function _pendFundirCeldaSemanalHtml(info, desde, hasta) {
+  info = info || { necesarias: 0 };
+  const verVencimiento = _pendFundirCalModo === 'vencimiento';
+  const alerta = info.atrasado ? _pendFundirBotonAlerta(info, '&#9888;', 'cal-aviso-atraso', 'Ver motivo del atraso previsto') : '';
+  const title = verVencimiento
+    ? `Grupos de ${fmtKg(_pendFundirCampanaKg())} que vencen esta semana`
+    : 'Fundiciones necesarias esta semana para que nada cruce su fecha de entrega sin fundirse';
+  return `<div class="cal-celda cal-sem-nec${info.atrasado ? ' cal-sem-nec-atrasada' : ''}" title="${title} · Del ${fmtFechaCorta(desde)} al ${fmtFechaCorta(hasta)}">${_pendFundirFmtNecesarias(info.necesarias)}${alerta}</div>`;
+}
+
+function _pendFundirPlanDelMes(diasVisibles, porFecha, planSemanal) {
+  const fin = _fechaISO(diasVisibles.at(-1));
+  const finAlertas = _pendFundirHorizonteAlertas();
+  const plan = planSemanal
+    ? new Map([...planSemanal].map(([semana, info]) => [semana, { ...info }]))
+    : _pendFundirPlanSemanalHasta(fin > finAlertas ? fin : finAlertas);
+  if (_pendFundirCalModo === 'vencimiento') {
+    const kgPorSemana = new Map();
+    for (const [fecha, dia] of porFecha) {
+      const semana = _pendFundirClaveSemanaISO(fecha);
+      const kg = dia.inicial.kg_pendientes + dia.programado.kg_pendientes;
+      kgPorSemana.set(semana, (kgPorSemana.get(semana) || 0) + kg);
+    }
+    for (const [semana, info] of plan) info.necesarias = (kgPorSemana.get(semana) || 0) / _pendFundirCampanaKg();
+    for (const [semana, kg] of kgPorSemana) {
+      if (kg > 0 && !plan.has(semana)) plan.set(semana, { necesarias: kg / _pendFundirCampanaKg(), atrasado: false });
+    }
+  }
+  return plan;
+}
+
+function _pendFundirBotonAlerta(datos, texto, clase, etiqueta) {
+  return `<button type="button" class="${clase}" aria-label="${etiqueta}" title="${etiqueta}" data-alerta="${_pendFundirEsc(JSON.stringify(datos))}" onclick="_pendFundirAbrirAlerta(event, this)">${texto}</button>`;
+}
+
+async function _pendFundirAbrirAlerta(event, boton) {
+  event.stopPropagation();
+  const datos = JSON.parse(boton.dataset.alerta);
+  let dlg = $id('pend-fundir-alerta-dialog');
+  if (!dlg) {
+    dlg = document.createElement('dialog');
+    dlg.id = 'pend-fundir-alerta-dialog';
+    dlg.setAttribute('aria-labelledby', 'pend-fundir-alerta-titulo');
+    dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
+    document.body.append(dlg);
+  }
+  const titulo = datos.atrasado ? 'Riesgo de atraso' : 'OT vencidas';
+  let detalle;
+  if (datos.atrasado) {
+    detalle = `<p>Para la semana del ${fmtFechaCorta(datos.desde)} al ${fmtFechaCorta(datos.hasta)}, la carga acumulada supera la capacidad configurada.</p>
+      <dl><dt>Carga por fundir hasta esa semana</dt><dd>${fmtKg(datos.demandaAcumulada)}</dd>
+      <dt>Capacidad acumulada hasta esa semana</dt><dd>${fmtKg(datos.capacidadAcumulada)}</dd>
+      <dt>Faltan cubrir</dt><dd>${fmtKg(datos.deficitKg)}</dd>
+      <dt>Días de fundición configurados por semana</dt><dd>${fmt(datos.diasConfigurados)}</dd>
+      <dt>Feriados y puentes en esa semana</dt><dd>${fmt(datos.noLaborables)}</dd>
+      <dt>Días hábiles en esa semana</dt><dd>${fmt(datos.diasHabiles)}</dd>
+      <dt>Capacidad en esa semana</dt><dd>${fmtKg(datos.capacidad * datos.kgPorCampana)}</dd>
+      <dt>Capacidad por campaña</dt><dd>${fmtKg(datos.kgPorCampana)}</dd></dl>
+      <p>La alerta usa un historial común de ${_PEND_FUNDIR_MESES_ALERTAS} meses.</p>`;
+  } else {
+    const fecha = !datos.inicioCasilla ? '' : datos.inicioCasilla === datos.finCasilla
+      ? ' en la casilla del ' + fmtFechaCorta(datos.inicioCasilla)
+      : ' del ' + fmtFechaCorta(datos.inicioCasilla) + ' al ' + fmtFechaCorta(datos.finCasilla);
+    const alcance = datos.alcance ? ' (' + _pendFundirEsc(datos.alcance) + ')' : '';
+    const fechas = datos.desde ? `<dt>Fechas previstas</dt><dd>${fmtFechaCorta(datos.desde)}${datos.hasta !== datos.desde ? ' al ' + fmtFechaCorta(datos.hasta) : ''}</dd>` : '';
+    detalle = `<p>Hay ${fmt(datos.vencidas)} OT${alcance}${fecha} con fecha prevista anterior a hoy (${fmtFechaCorta(datos.hoy)}) que todavía están pendientes de fundir.</p>
+      ${datos.kg != null ? `<dl>${fechas}<dt>Kilos pendientes con peso cargado</dt><dd>${fmtKg(datos.kg)}</dd>${datos.sinPeso ? `<dt>OT sin peso cargado</dt><dd>${fmt(datos.sinPeso)}</dd>` : ''}</dl>` : ''}`;
+  }
+  dlg.innerHTML = `<div class="pend-fundir-alerta-contenido"><h3 id="pend-fundir-alerta-titulo">${titulo}</h3>${detalle}
+    <h4>${datos.atrasado ? 'OT incluidas en la carga acumulada' : 'OT vencidas incluidas'}</h4>
+    <div class="pend-fundir-alerta-lista" aria-live="polite">Cargando OT…</div>
+    <form method="dialog"><button class="page-btn" autofocus>Cerrar</button></form></div>`;
+  const lista = dlg.querySelector('.pend-fundir-alerta-lista');
+  if (!dlg.open) dlg.showModal();
+  try {
+    const filas = await _pendFundirFilasAlerta(datos);
+    if (!lista.isConnected) return;
+    lista.innerHTML = _pendFundirTablaDetalleHtml(filas, { esAlerta: true });
+  } catch (e) {
+    lista.textContent = 'No se pudo cargar la lista de OT.';
+  }
+}
+
+function _pendFundirAlertaVencida(vencidas, fechas, alcance, filtros = {}) {
+  if (!vencidas) return '';
+  const [inicioCasilla, finCasilla = inicioCasilla] = Array.isArray(fechas) ? fechas : [fechas];
+  return _pendFundirBotonAlerta(
+    { vencidas, inicioCasilla, finCasilla, alcance, hoy: _fechaISO(new Date()),
+      meses: _pendFundirMeses, modo: _pendFundirCalModo, ...filtros },
+    '', 'cal-aviso-vencido', 'Ver por qué hay OT vencidas'
+  );
+}
+
+async function _pendFundirFilasAlerta(datos) {
+  const { inicioCasilla, finCasilla, modo } = datos;
+  const esSugerido = inicioCasilla && modo === 'sugerido';
+  const esDia = inicioCasilla && inicioCasilla === finCasilla;
+  const enCasilla = fecha => fecha >= inicioCasilla && fecha <= finCasilla;
+  const fechaPrevista = r => (r.fechaprevista || '').slice(0, 10);
+  const campo = r => _pendFundirCampoDeEstado((r.estado || '').toUpperCase());
+  const filtrarEtiqueta = filas => filas.filter(r => {
+    const esBatiplane = String(r.codigo_cliente || '').toUpperCase() === 'BA3';
+    return (!datos.campo || campo(r) === datos.campo)
+      && (datos.batiplane == null || datos.batiplane === esBatiplane);
+  });
+  const ciclos = esSugerido ? (_pendFundirSecuenciaColadas || []).filter(c => enCasilla(c.fechaColada)) : [];
+  const programadas = ciclos.flatMap(ciclo => _pendFundirFilasColada(ciclo)
+    .filter(r => fechaPrevista(r) && fechaPrevista(r) < datos.hoy)
+    .map(r => ({ ...r, fecha_colada_sugerida: ciclo.fechaColada })));
+  if (esDia && ciclos.length) return filtrarEtiqueta(programadas);
+
+  const params = { meses: inicioCasilla ? datos.meses : _PEND_FUNDIR_MESES_ALERTAS };
+  if (esDia && !esSugerido) params.fecha = inicioCasilla;
+  const filas = await api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS(params));
+  const pendientes = filas.filter(r => campo(r) && fechaPrevista(r));
+  if (datos.atrasado) {
+    return pendientes.filter(r => _pendFundirProximoHabil(fechaPrevista(r)) <= datos.hasta);
+  }
+  const vencidas = pendientes.filter(r => fechaPrevista(r) < datos.hoy);
+  if (!inicioCasilla) return vencidas;
+  if (!esSugerido) return filtrarEtiqueta(vencidas.filter(r => enCasilla(fechaPrevista(r))));
+  const idsMovidas = _pendFundirOtIdsClaimedPorSecuencia();
+  const fechasColadas = new Set(ciclos.map(c => c.fechaColada));
+  const sinColada = vencidas.filter(r => {
+    const fecha = _pendFundirProximoHabil(fechaPrevista(r));
+    return enCasilla(fecha) && !idsMovidas.has(r.ot_id) && !fechasColadas.has(fecha);
+  });
+  return filtrarEtiqueta(programadas.concat(sinColada));
+}
+
+function _pendFundirAlertasHtml(dias, plan) {
+  if (!dias) return '';
+  const hoy = _fechaISO(new Date());
+  const horizonte = _pendFundirHorizonteAlertas();
+  const vencidas = { hoy, vencidas: 0, kg: 0, sinPeso: 0, desde: '', hasta: '' };
+  for (const d of dias) {
+    const ots = d.inicial.ots + d.programado.ots;
+    if (d.fecha >= hoy || !ots) continue;
+    vencidas.vencidas += ots;
+    vencidas.kg += d.inicial.kg_pendientes + d.programado.kg_pendientes;
+    vencidas.sinPeso += (d.inicial.ots_sin_peso || 0) + (d.programado.ots_sin_peso || 0);
+    if (!vencidas.desde || d.fecha < vencidas.desde) vencidas.desde = d.fecha;
+    if (d.fecha > vencidas.hasta) vencidas.hasta = d.fecha;
+  }
+  const atraso = [...plan.values()].find(info => info.atrasado && info.desde <= horizonte);
+  return (vencidas.vencidas ? _pendFundirBotonAlerta(vencidas,
+    '&#9888; ' + fmt(vencidas.vencidas) + ' OT vencidas', 'cal-alerta-banner', 'Ver motivo de las OT vencidas') : '')
+    + (atraso ? _pendFundirBotonAlerta(atraso,
+      '&#9888; Riesgo de atraso en los próximos 60 días', 'cal-alerta-banner', 'Ver motivo del atraso previsto') : '');
+}
+
+// Casilla modificable "Días de fundición por semana" (pedido explícito del
+// usuario) -- valor único para toda la planta (GET/POST /api/fundicion/dias_semana,
+// mismo patrón que "Kg que produce el horno hoy"). index.html la deja
+// editable (pone _pendFundirPuedeEditarDiasFundicion = true tras loguearse);
+// kiosk.html (pantalla pública sin login, el POST exige auth) la muestra
+// solo de lectura.
+let _pendFundirPuedeEditarDiasFundicion = false;
+function _pendFundirCalConfigHtml() {
+  const id = 'pend-fundir-dias-fundicion';
+  const valor = _pendFundirDiasFundicionSemanaValor();
+  const cap = _pendFundirCapacidadSemanal();
+  const soloLectura = !_pendFundirPuedeEditarDiasFundicion;
+  return `<div style="display:flex;align-items:center;gap:8px;margin-top:10px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);font-size:12px;flex-wrap:wrap">
+    <span>D&iacute;as de fundici&oacute;n por semana:</span>
+    <input id="${id}" type="number" min="0.5" max="7" step="0.5" value="${valor}"${soloLectura ? ' disabled' : ''}
+      style="width:60px;padding:4px 6px;border-radius:5px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12px">
+    ${soloLectura ? '' : `<button class="page-btn" style="font-size:11px;padding:3px 9px" onclick="_pendFundirGuardarDiasFundicion('${id}')">Guardar</button>`}
+    <span style="color:var(--muted)">&rarr; ${cap} fundici&oacute;n${cap === 1 ? '' : 'es'}/semana de capacidad (${_PEND_FUNDIR_DIAS_POR_CAMPANA} d&iacute;as cada una)</span>
+  </div>`;
+}
+
+async function _pendFundirGuardarDiasFundicion(inputId) {
+  const inp = $id(inputId);
+  const dias = Number(String(inp?.value || '').replace(',', '.'));
+  if (!(dias > 0) || !isFinite(dias) || dias > 7) { alert('Ingresá un número de días entre 0 y 7.'); return; }
+  try {
+    const d = await api('/api/fundicion/dias_semana', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dias }) });
+    _pendFundirSetDiasFundicionSemana(d.dias);
+  } catch (e) { alert('No se pudo guardar: ' + e.message); return; }
+  if (_pendFundirIds) _renderPendFundirCalendario(_pendFundirIds.canvasId);
+  if (typeof _renderAlertaAtrasadosDashboard === 'function') _renderAlertaAtrasadosDashboard();
 }
 
 function _renderPendFundirCalendarioMensual(el) {
   const cursor = _pendFundirCalCursor;
   const año = cursor.getFullYear(), mes = cursor.getMonth();
-  const porFecha = new Map((_pendFundirCalData.dias || []).map(d => [d.fecha, d]));
+  // Modo "sugerido": lo que la secuencia de coladas sugeridas ya se llevó a
+  // un día de colada puntual se mueve de su día de origen al de destino --
+  // pedido explícito del usuario ("que se muevan las OT en el calendario...
+  // al día que las tomó"). _renderPendFundirCalendario ya esperó a que
+  // _pendFundirSecuenciaColadas esté resuelta antes de llamar acá.
+  // Modo "vencimiento": no se mueve nada -- cada OT se cuenta en su propia
+  // fecha de entrega (ver _pendFundirCalModo).
+  const verVencimiento = _pendFundirCalModo === 'vencimiento';
+  const porFecha = _pendFundirAgruparPorFechaEfectiva(_pendFundirCalData.dias, verVencimiento);
+  if (!verVencimiento) _pendFundirMoverPorFechaEfectiva(porFecha, _pendFundirSecuenciaColadas);
+  // En vencimiento se muestran las fundidas en su fecha prevista.
+  const fundidoPorFecha = verVencimiento ? _pendFundirFundidoPorFechaLiteral(_pendFundirCalData.dias) : null;
 
-  const primerDia = new Date(año, mes, 1);
-  const ultimoDia = new Date(año, mes + 1, 0);
-  const offsetInicio = (primerDia.getDay() + 6) % 7; // lunes = 0
-  const totalDias = ultimoDia.getDate();
+  const diasVisibles = _pendFundirDiasDelMes(año, mes);
   const hoyStr = _fechaISO(new Date());
+  const planSemanal = _pendFundirPlanDelMes(diasVisibles, porFecha);
 
-  let celdas = '';
-  for (let i = 0; i < offsetInicio; i++) celdas += '<div class="cal-celda cal-vacia"></div>';
-  for (let dia = 1; dia <= totalDias; dia++) {
-    const fechaStr = _fechaISO(new Date(año, mes, dia));
+  // Coladas reales (Ajuste de Composición) del mes que se está mostrando --
+  // cacheadas por mes para no repetir el pedido en cada clic de "anterior/
+  // siguiente" si ya se había cargado antes dentro de esta misma visita.
+  // _renderPendFundirCalendario (punto de entrada común) ya esperó a que
+  // esté resuelta antes de llamar acá -- no hace falta dispararla de nuevo.
+  const claveMes = _fechaISO(diasVisibles[0]) + '/' + _fechaISO(diasVisibles.at(-1));
+  const coladasReales = _pendFundirColadasRealesCache[claveMes] || {};
+  // Secuencia de coladas sugeridas (ver _pendFundirCargarSecuenciaColadas) --
+  // Map por fecha para O(1) en el loop de abajo. Un mismo día nunca es
+  // preparación de un ciclo Y colada de otro a la vez (preparar+fundir no se
+  // solapan), así que no hace falta resolver esa colisión. Vacía en modo
+  // "vencimiento": sin ella, prepPorFecha/coladaPorFecha quedan vacíos más
+  // abajo y cada celda cae sola en el camino literal (_pendFundirCalAbrirDia,
+  // sin tags Preparación/Sugerido) -- no hace falta otro if.
+  const secuenciaColadas = verVencimiento ? [] : (_pendFundirSecuenciaColadas || []);
+  const prepPorFecha = new Set(secuenciaColadas.map(c => c.fechaPrep).filter(Boolean));
+  const coladaPorFecha = new Map(secuenciaColadas.map(c => [c.fechaColada, c]));
+
+  const celdasArr = [];
+  for (const fecha of diasVisibles) {
+    const fechaStr = _fechaISO(fecha);
+    const fueraMes = fecha.getMonth() !== mes;
+    const dia = fecha.getDate();
+    const etiquetaDia = fueraMes ? dia + ' ' + _CAL_MESES[fecha.getMonth()].slice(0, 3).toLowerCase() : dia;
     const d = porFecha.get(fechaStr);
+    const fundido = fundidoPorFecha?.get(fechaStr);
+    const entregado = verVencimiento ? _pendFundirCalData.entregadas?.[fechaStr] : null;
     const esHoy = fechaStr === hoyStr;
-    const vencida = fechaStr < hoyStr && d && (d.inicial.ots > 0 || d.programado.ots > 0);
-    const tieneDatos = d && (d.inicial.ots || d.programado.ots || d.fundido.ots);
-    const clickAttr = tieneDatos ? ` style="cursor:pointer" onclick="_pendFundirCalAbrirDia('${fechaStr}')"` : '';
-    celdas += `<div class="cal-celda${esHoy ? ' cal-hoy' : ''}${vencida ? ' cal-vencida' : ''}"${clickAttr}>
-      <div class="cal-num">${dia}</div>
-      ${d ? _pendFundirCalBadgeHtml(_pendFundirCalNormSeg(d.inicial), 'cal-ini', 'Inicial') : ''}
-      ${d ? _pendFundirCalBadgeHtml(_pendFundirCalNormSeg(d.programado), 'cal-prog', 'Programado') : ''}
-      ${d ? _pendFundirCalBadgeHtml(_pendFundirCalNormSeg(d.fundido), 'cal-fund', 'Fundido') : ''}
+    const vencidas = (d?.inicial.vencidas || 0) + (d?.programado.vencidas || 0);
+    const tieneDatos = (d && (d.inicial.ots || d.programado.ots)) || (fundido && fundido.ots) || entregado?.ots;
+    // Un día "Sugerido: colada" abre las OT que esa secuencia le asignó
+    // (_pendFundirCalAbrirDiaSugerido), no las que vencen literalmente ese
+    // día -- pedido explícito del usuario ("mover las OT en el calendario
+    // para ver todo lo sugerido a fundir").
+    const esDiaSugerido = coladaPorFecha.has(fechaStr);
+    const clickAttr = esDiaSugerido
+      ? ` style="cursor:pointer" onclick="_pendFundirCalAbrirDiaSugerido('${fechaStr}')"`
+      : tieneDatos ? ` style="cursor:pointer" onclick="_pendFundirCalAbrirDia('${fechaStr}')"` : '';
+    const info = _pendFundirFeriadosCache[fecha.getFullYear()]?.[fechaStr];
+    const tipoDia = info ? info.tipo : null;
+    const claseCelda = tipoDia === 'puente' ? ' cal-puente-dia' : (tipoDia === 'feriado' || tipoDia === 'finde') ? ' cal-nolaborable' : '';
+    // El nombre va escrito en la celda (hay lugar) en vez de solo en un
+    // tooltip -- fin de semana no lleva nombre, "Sáb"/"Dom" ya lo dice la
+    // columna.
+    const nombreDiaHtml = info && info.nombre && tipoDia !== 'finde'
+      ? `<div class="cal-feriado-nombre">${_pendFundirEsc(info.nombre)}</div>` : '';
+    // Coladas reales de Ajuste de Composición ese día (distinto de "Fundido",
+    // que sale del estado de la OT en Access) -- puede haber varias.
+    const coladasDia = coladasReales[fechaStr];
+    const coladaRealHtml = coladasDia
+      ? `<div class="cal-badge cal-colada-real" title="${coladasDia.map(c => _pendFundirEsc(c.colada)).join(', ')}">&#9879; ${coladasDia.length} colada${coladasDia.length === 1 ? '' : 's'} real${coladasDia.length === 1 ? '' : 'es'}</div>`
+      : '';
+    // Secuencia de coladas sugeridas (según la última real) -- un día es
+    // preparación, el siguiente es el sugerido para fundir con sus
+    // materiales/kg (3 divisiones de _agruparPorMaterial, ~3000kg).
+    const esPrep = prepPorFecha.has(fechaStr);
+    const cicloColada = coladaPorFecha.get(fechaStr);
+    const esSugerido = !!cicloColada;
+    const marcaSugerida = vencidas ? ' cal-tag-vencido' : '';
+    const sinPesoSugerida = (d?.inicial.ots_sin_peso || 0) + (d?.programado.ots_sin_peso || 0);
+    const sugerenciaHtml = esPrep
+      ? '<div class="cal-sugerencia cal-sugerencia-prep">Preparaci&oacute;n</div>'
+      : esSugerido
+      ? `<div class="cal-sugerencia cal-sugerencia-colada${marcaSugerida}${sinPesoSugerida ? ' cal-tag-sin-peso' : ''}" title="${cicloColada.divisiones.map(dv => (dv.materiales || []).join('/') + ': ' + fmtKg(dv.kg)).join(' &middot; ')}${marcaSugerida ? ' · Incluye OT vencidas' : ''}${sinPesoSugerida ? ' · ' + fmt(sinPesoSugerida) + ' OT sin peso cargado' : ''}"><button type="button" class="cal-sugerencia-enlace" onclick="event.stopPropagation();_pendFundirCalAbrirDiaSugerido('${fechaStr}')">Sugerido: colada (${fmtKg(cicloColada.divisiones.reduce((s, dv) => s + (dv.kg || 0), 0))})</button>${_pendFundirAlertaVencida(vencidas, fechaStr, 'Colada sugerida')}</div>`
+      : '';
+    const html = `<div class="cal-celda${fueraMes ? ' cal-fuera-mes' : ''}${esHoy ? ' cal-hoy' : ''}${vencidas ? ' cal-vencida' : ''}${claseCelda}${esPrep ? ' cal-dia-prep' : ''}${esSugerido ? ' cal-dia-sugerido' : ''}" data-fecha="${fechaStr}"${clickAttr}>
+      <div class="cal-num${_pendFundirClaseDia(tipoDia)}">${etiquetaDia}</div>
+      ${nombreDiaHtml}
+      ${d ? _pendFundirCalBadgeHtml(_pendFundirCalNormSeg(d.inicial), 'cal-ini', 'Inicial', 'OT', fechaStr) : ''}
+      ${d ? _pendFundirCalBadgeHtml(_pendFundirCalNormSeg(d.programado), 'cal-prog', 'Programado', 'OT', fechaStr) : ''}
+      ${fundido ? _pendFundirCalBadgeHtml(_pendFundirCalNormSeg(fundido), 'cal-fund', 'Fundido') : ''}
+      ${entregado ? _pendFundirCalBadgeHtml(_pendFundirCalNormSeg(entregado), 'cal-ent', 'Entregadas', 'entregadas') : ''}
+      ${coladaRealHtml}
+      ${sugerenciaHtml}
     </div>`;
+    celdasArr.push(html);
   }
-  const restante = (7 - ((offsetInicio + totalDias) % 7)) % 7;
-  for (let i = 0; i < restante; i++) celdas += '<div class="cal-celda cal-vacia"></div>';
+  let celdas = '';
+  let totalSemanas = 0;
+  for (let i = 0; i < celdasArr.length; i += 7) {
+    celdas += celdasArr.slice(i, i + 7).join('');
+    const info = planSemanal.get(_pendFundirClaveSemanaISO(_fechaISO(diasVisibles[i + 3])));
+    totalSemanas += info?.necesarias || 0;
+    celdas += _pendFundirCeldaSemanalHtml(info, diasVisibles[i], diasVisibles[i + 6]);
+  }
 
   el.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:center;gap:14px;margin-bottom:10px">
@@ -256,80 +1531,318 @@ function _renderPendFundirCalendarioMensual(el) {
       <span style="font-size:13px;font-weight:600;min-width:150px;text-align:center">${_CAL_MESES[mes]} ${año}</span>
       <button class="page-btn" style="padding:3px 10px" onclick="_pendFundirCalCambiarPeriodo(1)">&#8250;</button>
       ${_pendFundirCalVistaBtnsHtml()}
+      ${_pendFundirCalModoBtnsHtml()}
       ${_pendFundirCalImprimirBtnHtml()}
     </div>
-    <div class="cal-grid cal-header">${_CAL_DIAS_SEMANA.map(d => `<div class="cal-dow">${d}</div>`).join('')}</div>
-    <div class="cal-grid">${celdas}</div>
+    ${_pendFundirAlertasHtml(_pendFundirCalData.diasAlertas, planSemanal)}
+    <div class="cal-grid cal-header cal-grid-sem">${_pendFundirDiasSemanaOrdenadas().map(d => `<div class="cal-dow">${d}</div>`).join('')}<div class="cal-dow cal-dow-sem" title="${verVencimiento ? 'Grupos de ' + fmtKg(_pendFundirCampanaKg()) + ' que vencen esa semana' : 'Fundiciones necesarias esa semana'}">Fundiciones<br>por semana</div></div>
+    <div class="cal-grid cal-grid-sem">${celdas}</div>
+    <div class="cal-grid cal-grid-sem cal-total-semanas">
+      <span>Total de las semanas visibles</span><strong>${_pendFundirFmtNecesarias(totalSemanas)}</strong>
+    </div>
+    <div style="display:flex;gap:14px;font-size:10px;color:var(--muted);margin-top:6px;flex-wrap:wrap">
+      <span><span style="color:var(--red);font-weight:700">N&uacute;mero</span> en rojo: fin de semana o feriado</span>
+      <span><span style="color:var(--yellow);font-weight:700">N&uacute;mero</span> en amarillo: puente (no laborable)</span>
+      <span>&#128293; ${verVencimiento ? `grupos de ${fmtKg(_pendFundirCampanaKg())} que vencen esa semana` : 'fundiciones necesarias esa semana, para no atrasarte'}</span>
+      <span class="pend-fundir-aviso-sin-peso">Borde amarillo: OT sin peso cargado</span>
+      <span>&#9879; colada(s) real(es) ese d&iacute;a, seg&uacute;n Ajuste de Composici&oacute;n</span>
+      <span><span style="color:#7cb342;font-weight:700">Preparaci&oacute;n</span>/<span style="color:#ffa726;font-weight:700">Sugerido: colada</span>: pr&oacute;ximos pasos seg&uacute;n la &uacute;ltima colada real</span>
+    </div>
+    ${_pendFundirCalConfigHtml()}
     ${_pendFundirCalSinFechaHtml()}`;
 }
 
-// Semana-del-mes de un dia: bloques fijos de 7 dias (1-7, 8-14, 15-21, 22-fin)
-// sin importar que dia de la semana arranca el mes -- 4 semanas siempre,
-// mismo numero de fila en cualquier mes, para que "semana 2" siempre sea
-// "8-14" y no dependa de si el mes empezo lunes o jueves.
-function _semanaDelMes(dia) {
-  return Math.min(4, Math.ceil(dia / 7));
+// Cuenta feriados + puentes (NO fines de semana -- esos ya están afuera de
+// la cuenta de "días de fundición por semana" por diseño, un número que de
+// por sí asume Lun-Vie) en un rango de fechas [desde, hasta] inclusive,
+// usando el cache de feriados ya cargado -- para descontarlos de la
+// capacidad de ESA semana puntual en _pendFundirSimularSemanas (pedido
+// explícito del usuario: la columna de "cuántas fundir esa semana" no
+// reflejaba un puente/feriado de esa semana en particular, solo usaba el
+// valor configurado a secas).
+function _pendFundirNoLaborablesEntreSemana(desdeStr, hastaStr) {
+  if (!desdeStr || !hastaStr) return 0;
+  let n = 0;
+  const [y1, m1, d1] = desdeStr.split('-').map(Number);
+  const [y2, m2, d2] = hastaStr.split('-').map(Number);
+  let cursor = new Date(y1, m1 - 1, d1);
+  const fin = new Date(y2, m2 - 1, d2);
+  while (cursor <= fin) {
+    const fechaStr = _fechaISO(cursor);
+    const info = _pendFundirFeriadosCache[cursor.getFullYear()] && _pendFundirFeriadosCache[cursor.getFullYear()][fechaStr];
+    const dia = cursor.getDay();
+    if (dia >= 1 && dia <= 5 && (info?.tipo === 'feriado' || info?.tipo === 'puente')) n++;
+    cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1);
+  }
+  return n;
 }
 
-// Agrupa _pendFundirCalData.dias en {totalDias, semanas: [4 x {diaMin,diaMax,
-// vencido,programado,fundido}], vencido} por mes, para la vista anual
-// (pantalla e impresion, mismo calculo para las dos). Las 4 semanas siempre
-// estan presentes -- rango fijo aunque no tengan ninguna OT esa semana.
-function _pendFundirCalAgruparAnual(año) {
+// Simula semana a semana (bloques en orden cronológico, cada uno con al
+// menos `.kgFresco`, y opcionalmente `.desde`/`.hasta` -- ver
+// _pendFundirNoLaborablesEntreSemana) cuántas fundiciones hacen falta y si
+// esa semana queda atrasada. Dos pasadas independientes, con la capacidad
+// configurable _pendFundirCapacidadSemanal ("Días de fundición por
+// semana"), reducida POR BLOQUE según los feriados/puentes que caigan
+// dentro de ese rango puntual (sin `.desde`/`.hasta`, usa la capacidad
+// configurada a secas -- hoy ningún caller la omite, pero no hay por qué
+// exigirla):
+//
+// 1) Atrasado = pregunta ESTRUCTURAL, no depende de cómo se ordene el
+//    trabajo: si ni fundiendo a pleno desde la primera semana se llega a
+//    cubrir lo que va venciendo acumulado hasta ahí, esa semana (y lo que
+//    dependa de ese arrastre) queda atrasada. Es la misma garantía de
+//    "si una semana se llena todo se va moviendo hacia la siguiente" que
+//    pedido el usuario, pero mirando el acumulado real por fecha, no una
+//    cuenta semana a semana que ya "gastó" la capacidad en adelantar otra cosa.
+//    Se calcula igual sin importar el modo (ver _pendFundirCalModo) -- es una
+//    pregunta aparte de cómo se MUESTRA "necesarias" en los otros dos puntos.
+// 2) "necesarias" en modo "sugerido" (el de siempre) es el kg que el
+//    algoritmo (_pendFundirCargarSecuenciaColadas) propuso de verdad fundir
+//    esa semana, dividido _pendFundirCampanaKg() -- NO una simulación de
+//    capacidad en paralelo (lo que hacía antes, adelantando/postergando con
+//    una "bolsa"), y tampoco una cuenta de días enteros (lo que hacía hasta
+//    hace un momento): un día de colada que no llega a los 3000kg (el
+//    último de un ciclo, con lo que quedaba) se ve como fracción, igual que
+//    en modo "vencimiento" (pedido explícito del usuario, "que muestre las
+//    cantidades con su decimal cuando no se complete 3000kg"). Es la misma
+//    cuenta por construcción que el número de los tags "Sugerido: colada"
+//    que se ven en la grilla para esos mismos días.
+// 3) "necesarias" en modo "vencimiento" ignora la secuencia sugerida -- ver
+//    el primer `if` del cuerpo, más abajo.
+//
+// Muta cada bloque in-place (agrega `.necesarias`/`.atrasado`) y también
+// devuelve el array.
+function _pendFundirSimularSemanas(bloques) {
+  const tam = _pendFundirCampanaKg();
+  const diasConfigurados = _pendFundirDiasFundicionSemanaValor();
+
+  let cumDemanda = 0, cumCapacidad = 0;
+  for (const b of bloques) {
+    b.noLaborables = _pendFundirNoLaborablesEntreSemana(b.desde, b.hasta);
+    // Los días configurados son un cupo que puede repartirse dentro de la semana.
+    b.diasHabiles = Math.max(0, _PEND_FUNDIR_DIAS_HABILES_SEMANA - b.noLaborables);
+    const diasDisponibles = Math.min(diasConfigurados, b.diasHabiles);
+    b.capacidad = Math.floor(diasDisponibles / _PEND_FUNDIR_DIAS_POR_CAMPANA);
+    cumDemanda += b.kgFresco;
+    cumCapacidad += b.capacidad * tam;
+    b.demandaAcumulada = cumDemanda;
+    b.capacidadAcumulada = cumCapacidad;
+    b.deficitKg = Math.max(0, cumDemanda - cumCapacidad);
+    b.atrasado = b.deficitKg >= 0.01;
+    b.diasConfigurados = diasConfigurados;
+    b.kgPorCampana = tam;
+  }
+
+  // Modo "vencimiento" (ver _pendFundirCalModo): la columna no plantea un
+  // plan de capacidad adelantando/postergando entre semanas -- dice
+  // literalmente cuántos grupos de _pendFundirCampanaKg() vencen ESA
+  // semana, sin redondear para arriba ni tope de capacidad (6000kg -> 2,
+  // 4500kg -> 1,5, pedido explícito del usuario). ".atrasado" se deja
+  // calculado igual que siempre (pregunta estructural aparte, ver el
+  // comentario grande de esta función) para no perder el aviso.
+  if (_pendFundirCalModo === 'vencimiento') {
+    for (const b of bloques) b.necesarias = b.kgFresco / tam;
+    return bloques;
+  }
+
+  // _renderPendFundirCalendario ya esperó a que _pendFundirSecuenciaColadas
+  // esté resuelta antes de llegar hasta acá (ver ese punto de entrada) -- el
+  // `|| []` es solo defensivo.
+  for (const b of bloques) b.necesarias = _pendFundirCargaSugerida(b.desde, b.hasta) / tam;
+  return bloques;
+}
+
+function _pendFundirCargaSugerida(desde, hasta) {
+  const ciclos = (_pendFundirSecuenciaColadas || []).filter(c => c.fechaColada >= desde && c.fechaColada <= hasta);
+  return ciclos.reduce((kg, ciclo) => kg + ciclo.divisiones.reduce((s, div) => s + (div.kg || 0), 0), 0);
+}
+
+// Demanda de fundición por día hábil. El saldo vencido entra en el primer
+// día hábil y los tres avisos usan estas mismas fechas para evaluar capacidad.
+function _pendFundirKgPorFechaYVencido(dias) {
   const hoyStr = _fechaISO(new Date());
-  const meses = Array.from({ length: 12 }, (_, i) => {
-    const totalDias = new Date(año, i + 1, 0).getDate();
-    const rangos = [[1, 7], [8, 14], [15, 21], [22, totalDias]];
+  const porFechaEfectiva = _pendFundirAgruparPorFechaEfectiva(dias || (_pendFundirCalData && _pendFundirCalData.dias) || []);
+  const kgPorFecha = new Map();
+  for (const [fecha, d] of porFechaEfectiva) {
+    kgPorFecha.set(fecha, (d.inicial.kg_pendientes || 0) + (d.programado.kg_pendientes || 0));
+  }
+  return { hoyStr, kgPorFecha };
+}
+
+// Lunes de la semana real (ISO, lunes a domingo) de una fecha, como clave
+// 'YYYY-MM-DD' -- usado por la vista mensual en vez de los bloques fijos de
+// la anual porque sus filas son semanas de calendario de verdad. Agrupar por
+// el lunes (en vez de por el primer día que muestra la grilla) funciona
+// igual si la semana empieza domingo o lunes (_pendFundirSemanaInicio, ver
+// Opciones): con esas dos únicas opciones, lunes-a-viernes nunca queda
+// partido entre dos filas -- "empieza domingo" solo corre el lunes un
+// puesto a la derecha dentro de la MISMA fila, nunca a la fila siguiente.
+function _pendFundirClaveSemanaISO(fechaStr) {
+  const [y, m, d] = fechaStr.split('-').map(Number);
+  const date = new Date(y, m - 1, d);
+  const dow = date.getDay(); // 0=domingo..6=sábado
+  const diffAlLunes = dow === 0 ? -6 : 1 - dow;
+  return _fechaISO(new Date(y, m - 1, d + diffAlLunes));
+}
+
+// Evalúa la capacidad acumulada por semana ISO desde hoy, incluso al cruzar
+// de mes o año. Cada vista muestra los avisos de ese mismo cálculo.
+function _pendFundirPlanSemanalHasta(hastaStr, dias = _pendFundirCalData?.diasAlertas) {
+  if (dias === null) return new Map();
+  const { hoyStr, kgPorFecha } = _pendFundirKgPorFechaYVencido(dias);
+  const resultado = new Map();
+  if (hastaStr < hoyStr) return resultado; // mes totalmente en el pasado -- nada que planificar
+  let fechaTope = hastaStr;
+  for (const fecha of kgPorFecha.keys()) if (fecha > fechaTope) fechaTope = fecha;
+
+  const bloques = [];
+  let cursor = _pendFundirClaveSemanaISO(hoyStr);
+  while (cursor <= fechaTope) {
+    const [y, m, d] = cursor.split('-').map(Number);
+    const finSemana = _fechaISO(new Date(y, m - 1, d + 6));
+    const desdeStr = cursor < hoyStr ? hoyStr : cursor;
+    let kgFresco = 0;
+    for (const [fecha, kg] of kgPorFecha) if (fecha >= desdeStr && fecha <= finSemana) kgFresco += kg;
+    // Rango completo de la semana (lunes a domingo), no recortado a partir
+    // de hoy -- ver el mismo comentario en _pendFundirCalAgruparAnual.
+    bloques.push({ clave: cursor, kgFresco, desde: cursor, hasta: finSemana });
+    cursor = _fechaISO(new Date(y, m - 1, d + 7));
+  }
+  _pendFundirSimularSemanas(bloques);
+  for (const b of bloques) if (b.clave <= hastaStr) resultado.set(b.clave, b);
+  return resultado;
+}
+
+function _pendFundirHorizonteAlertas() {
+  const fin = new Date();
+  fin.setDate(fin.getDate() + 60);
+  return _fechaISO(fin);
+}
+
+// Para el banner "Trabajos atrasados" del Dashboard (pedido explícito del
+// usuario, además de la alerta dentro del calendario) -- fetch propio de
+// datos + feriados + horno kg + días de fundición, sin tocar el estado
+// global del calendario (_pendFundirCalData) que esta misma pantalla pueda
+// estar mostrando en su propia tarjeta de Pendiente de fundir. Mira los
+// próximos 60 días, suficiente para que una semana atrasada hoy se note
+// aunque el Dashboard se abra antes de que el calendario cargue nada.
+async function _pendFundirCargarBaseAlertas(calendario) {
+  const añoHoy = new Date().getFullYear();
+  const [data, horno, diasFundicion] = await Promise.all([
+    calendario || api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses: _PEND_FUNDIR_MESES_ALERTAS })),
+    api('/api/horno/kg'),
+    api('/api/fundicion/dias_semana'),
+    _pendFundirAsegurarFeriados(añoHoy),
+    _pendFundirAsegurarFeriados(añoHoy + 1),
+  ]);
+  _pendFundirSetHornoKg(horno.kg);
+  _pendFundirSetDiasFundicionSemana(diasFundicion.dias);
+  return data.dias;
+}
+
+async function _pendFundirCargarAlertas() {
+  try {
+    const dias = await _pendFundirCargarBaseAlertas();
+    const plan = _pendFundirPlanSemanalHasta(_pendFundirHorizonteAlertas(), dias);
+    return _pendFundirAlertasHtml(dias, plan);
+  } catch (e) { return ''; }
+}
+
+// Cada mes muestra las mismas semanas completas que el calendario mensual.
+// El total del mes cuenta solo las fechas que pertenecen a ese mes.
+function _pendFundirCalAgruparAnual(año, planSemanal) {
+  const verVencimiento = _pendFundirCalModo === 'vencimiento';
+  const porFecha = _pendFundirAgruparPorFechaEfectiva(_pendFundirCalData.dias, verVencimiento);
+  if (!verVencimiento) _pendFundirMoverPorFechaEfectiva(porFecha, _pendFundirSecuenciaColadas);
+  const fundidas = verVencimiento ? _pendFundirFundidoPorFechaLiteral(_pendFundirCalData.dias) : null;
+  const entregadas = verVencimiento ? _pendFundirCalData.entregadas : null;
+  const tam = _pendFundirCampanaKg();
+  const plan = _pendFundirPlanDelMes(_pendFundirDiasDelMes(año, 11), porFecha, planSemanal);
+
+  function acumular(seg, raw) {
+    const valores = _pendFundirCalNormSeg(raw);
+    for (const campo of Object.keys(valores)) seg[campo] += valores[campo];
+  }
+
+  return _CAL_MESES.map((_, mes) => {
+    const fechas = _pendFundirDiasDelMes(año, mes);
+    const semanas = [];
+    let kgMes = 0;
+    for (let i = 0; i < fechas.length; i += 7) {
+      const desde = fechas[i];
+      const hasta = fechas[i + 6];
+      const info = plan.get(_pendFundirClaveSemanaISO(_fechaISO(fechas[i + 3])));
+      const sem = {
+        desde, hasta,
+        inicial: _pendFundirCalNormSeg(), programado: _pendFundirCalNormSeg(),
+        fundido: _pendFundirCalNormSeg(), entregado: _pendFundirCalNormSeg(),
+        alerta: info?.atrasado ? info : null,
+        necesarias: info?.necesarias || 0,
+      };
+      for (const fecha of fechas.slice(i, i + 7)) {
+        const fechaStr = _fechaISO(fecha);
+        const dia = porFecha.get(fechaStr);
+        if (dia) {
+          acumular(sem.inicial, dia.inicial);
+          acumular(sem.programado, dia.programado);
+          if (fecha.getMonth() === mes) kgMes += dia.inicial.kg_pendientes + dia.programado.kg_pendientes;
+        }
+        acumular(sem.fundido, fundidas?.get(fechaStr));
+        acumular(sem.entregado, entregadas?.[fechaStr]);
+      }
+      sem.vencido = !!(sem.inicial.vencidas || sem.programado.vencidas);
+      semanas.push(sem);
+    }
+    const primeraFecha = _fechaISO(new Date(año, mes, 1));
+    const ultimaFecha = _fechaISO(new Date(año, mes + 1, 0));
     return {
-      totalDias,
-      semanas: rangos.map(([diaMin, diaMax]) => ({
-        diaMin, diaMax, vencido: false,
-        inicial: { ots: 0, kg: 0, batOts: 0, batKg: 0 }, programado: { ots: 0, kg: 0, batOts: 0, batKg: 0 }, fundido: { ots: 0, kg: 0, batOts: 0, batKg: 0 },
-      })),
-      vencido: false,
+      semanas,
+      vencido: semanas.some(sem => sem.vencido),
+      alerta: semanas.find(sem => sem.alerta)?.alerta,
+      totalNecesarias: (verVencimiento ? kgMes : _pendFundirCargaSugerida(primeraFecha, ultimaFecha)) / tam,
     };
   });
-  (_pendFundirCalData.dias || []).forEach((d) => {
-    const [y, m, dia] = d.fecha.split('-').map(Number);
-    if (y !== año) return;
-    const mesInfo = meses[m - 1];
-    const sem = mesInfo.semanas[_semanaDelMes(dia) - 1];
-    const acumular = (seg, raw) => {
-      seg.ots += raw.ots || 0;
-      seg.kg  += raw.kg_pendientes || 0;
-      seg.batOts += (raw.batiplane && raw.batiplane.ots) || 0;
-      seg.batKg  += (raw.batiplane && raw.batiplane.kg_pendientes) || 0;
-    };
-    acumular(sem.inicial, d.inicial);
-    acumular(sem.programado, d.programado);
-    acumular(sem.fundido, d.fundido);
-    if (d.fecha < hoyStr && (d.inicial.ots > 0 || d.programado.ots > 0)) { sem.vencido = true; mesInfo.vencido = true; }
-  });
-  return meses;
+}
+
+function _pendFundirRangoSemanaHtml(sem) {
+  const etiqueta = fecha => String(fecha.getDate()).padStart(2, '0') + '/' + String(fecha.getMonth() + 1).padStart(2, '0');
+  return `<span title="Del ${fmtFechaCorta(sem.desde)} al ${fmtFechaCorta(sem.hasta)}">${etiqueta(sem.desde)}–<wbr>${etiqueta(sem.hasta)}</span>`;
 }
 
 function _renderPendFundirCalendarioAnual(el) {
+  const verVencimiento = _pendFundirCalModo === 'vencimiento';
   const año = _pendFundirCalCursor.getFullYear();
-  const meses = _pendFundirCalAgruparAnual(año);
+  const finAño = año + '-12-31';
+  const finAlertas = _pendFundirHorizonteAlertas();
+  const plan = _pendFundirPlanSemanalHasta(finAño > finAlertas ? finAño : finAlertas);
+  const meses = _pendFundirCalAgruparAnual(año, plan);
 
   const celdas = _CAL_MESES.map((nombre, i) => {
     const mesInfo = meses[i];
-    const tieneDatos = mesInfo.semanas.some(sem => sem.inicial.ots || sem.programado.ots || sem.fundido.ots);
+    const tieneDatos = mesInfo.alerta || mesInfo.semanas.some(sem => sem.inicial.ots || sem.programado.ots || sem.fundido.ots || sem.entregado.ots) || mesInfo.totalNecesarias > 0;
     const filas = mesInfo.semanas.map((sem) => {
-      const rango = sem.diaMin === sem.diaMax ? `${sem.diaMin}` : `${sem.diaMin}-${sem.diaMax}`;
-      return `<tr class="${sem.vencido ? 'cal-semana-vencida' : ''}">
-        <td class="cal-mes-td-sem">${rango}</td>
-        <td><div class="cal-mes-td-badges">${_pendFundirCalBadgeHtml(sem.inicial, 'cal-ini', 'Inicial')}</div></td>
-        <td><div class="cal-mes-td-badges">${_pendFundirCalBadgeHtml(sem.programado, 'cal-prog', 'Programado')}</div></td>
-        <td><div class="cal-mes-td-badges">${_pendFundirCalBadgeHtml(sem.fundido, 'cal-fund', 'Fundido')}</div></td>
+      const fechas = [_fechaISO(sem.desde), _fechaISO(sem.hasta)];
+      const necCelda = `<b>${_pendFundirFmtNecesarias(sem.necesarias)}</b>`
+        + (sem.alerta ? _pendFundirBotonAlerta(sem.alerta, '&#9888;', 'cal-aviso-atraso', 'Ver motivo del atraso previsto') : '');
+      return `<tr class="${sem.vencido ? 'cal-semana-vencida' : ''}${sem.alerta ? ' cal-semana-atrasada' : ''}">
+        <td class="cal-mes-td-sem">${_pendFundirRangoSemanaHtml(sem)}</td>
+        <td><div class="cal-mes-td-badges">${_pendFundirCalBadgeHtml(sem.inicial, 'cal-ini', 'Inicial', 'OT', fechas)}</div></td>
+        <td><div class="cal-mes-td-badges">${_pendFundirCalBadgeHtml(sem.programado, 'cal-prog', 'Programado', 'OT', fechas)}</div></td>
+        ${verVencimiento ? `
+          <td><div class="cal-mes-td-badges">${_pendFundirCalBadgeHtml(sem.fundido, 'cal-fund', 'Fundido')}</div></td>
+          <td><div class="cal-mes-td-badges">${_pendFundirCalBadgeHtml(sem.entregado, 'cal-ent', 'Entregadas')}</div></td>` : ''}
+        <td style="text-align:center">${necCelda}</td>
       </tr>`;
     }).join('');
     const tabla = tieneDatos ? `<table class="cal-mes-tabla">
-      <thead><tr><th>Sem.</th><th>Inicial</th><th>Programado</th><th>Fundido</th></tr></thead>
+      <thead><tr><th>Sem.</th><th>Inicial</th><th>Programado</th>${verVencimiento ? '<th>Fundido</th><th>Entregadas</th>' : ''}<th>Fundiciones por semana</th></tr></thead>
       <tbody>${filas}</tbody>
+      ${mesInfo.totalNecesarias > 0 ? `<tfoot><tr class="cal-mes-total">
+        <td colspan="${verVencimiento ? 6 : 4}" title="Cuenta únicamente los días de este mes">Total de ${nombre.toLowerCase()} · ${_pendFundirFmtNecesarias(mesInfo.totalNecesarias)} fundiciones</td>
+      </tr></tfoot>` : ''}
     </table>` : '<div class="cal-mes-vacio">&mdash;</div>';
     return `<div class="cal-mes-celda${mesInfo.vencido ? ' cal-vencida' : ''}" onclick="_pendFundirCalIrAMes(${i})">
-      <div class="cal-mes-nombre">${nombre}</div>
+      <div class="cal-mes-nombre">${nombre}${mesInfo.alerta ? _pendFundirBotonAlerta(mesInfo.alerta, '&#9888; Riesgo de atraso', 'cal-aviso-atraso', 'Ver motivo del atraso previsto') : ''}</div>
       ${tabla}
     </div>`;
   }).join('');
@@ -340,24 +1853,79 @@ function _renderPendFundirCalendarioAnual(el) {
       <span style="font-size:13px;font-weight:600;min-width:150px;text-align:center">${año}</span>
       <button class="page-btn" style="padding:3px 10px" onclick="_pendFundirCalCambiarPeriodo(1)">&#8250;</button>
       ${_pendFundirCalVistaBtnsHtml()}
+      ${_pendFundirCalModoBtnsHtml()}
       ${_pendFundirCalImprimirBtnHtml()}
     </div>
+    ${_pendFundirAlertasHtml(_pendFundirCalData.diasAlertas, plan)}
     <div class="cal-anual-grid">${celdas}</div>
+    <div style="font-size:10px;color:var(--muted);margin-top:6px">${verVencimiento
+      ? `La columna "Fundiciones" dice cu&aacute;ntos grupos de ${fmtKg(_pendFundirCampanaKg())} vencen esa semana (kg que vence / ${fmtKg(_pendFundirCampanaKg())}, sin redondear).`
+      : 'La columna "Fundiciones" dice cu&aacute;ntas veces hay que fundir esa semana para que nada cruce su fecha de entrega sin fundirse (lo vencido se suma entero a la primera semana accionable, acotado por la capacidad semanal configurada abajo).'}</div>
+    ${_pendFundirCalConfigHtml()}
     ${_pendFundirCalSinFechaHtml()}`;
 }
 
 function _pendFundirCalAbrirDia(fechaStr) {
   const [y, m, d] = fechaStr.split('-');
-  _abrirPendFundirDetalle(`Fecha de entrega — ${d}/${m}/${y}`, { fecha: fechaStr });
+  const verVencimiento = _pendFundirCalModo === 'vencimiento';
+  const fechas = verVencimiento ? [fechaStr] : _pendFundirFechasQueMapeanA(fechaStr);
+  const sufijo = fechas.length > 1 ? ' (incluye días no laborables y/o vencidos corridos a este)' : '';
+  const fechaEntregadas = verVencimiento && _pendFundirCalData.entregadas?.[fechaStr]
+    ? fechaStr : null;
+  return _abrirPendFundirDetalle(`Fecha de entrega — ${d}/${m}/${y}${sufijo}`, { fecha: fechas, fechaEntregadas });
+}
+
+// Adapta una fila de Vencidos/Próximos (la que trae _agruparPorMaterial en
+// cada "parte") a la forma que espera _renderPendFundirDetalle -- no son los
+// mismos nombres de campo que /api/dashboard/pendiente_fundir/detalle
+// (ésta no tiene precio cargado, por eso pesos_pendientes queda en null).
+function _pendFundirFilaComoDetalle(parte) {
+  const r = parte.row;
+  return {
+    ot_id: r.ot_id,
+    estado: r.ot_estado_cod,
+    estado_label: r.ot_estado,
+    nombrepieza: r.nombrepieza,
+    material: r.material,
+    codigo_material: r.codigo_material,
+    codigo_cliente: r.códigocliente,
+    cliente_nombre: r.cliente_nombre,
+    pendientes: parte.piezas,
+    kg_pendientes: parte.kg,
+    sin_peso: parte.sinPeso,
+    pesos_pendientes: null,
+    fechaprevista: r.fecha_entrega,
+  };
+}
+
+function _pendFundirFilasColada(ciclo) {
+  const filas = new Map();
+  for (const parte of _pendFundirMovimientosEfectivos([ciclo])) {
+    const fila = filas.get(parte.otId);
+    if (fila) {
+      fila.pendientes += parte.piezas;
+      fila.kg_pendientes += parte.kg;
+    } else {
+      filas.set(parte.otId, _pendFundirFilaComoDetalle(parte));
+    }
+  }
+  return [...filas.values()];
+}
+
+function _pendFundirCalAbrirDiaSugerido(fechaStr) {
+  const ciclo = (_pendFundirSecuenciaColadas || []).find(c => c.fechaColada === fechaStr);
+  if (!ciclo) return;
+  const [y, m, d] = fechaStr.split('-');
+  return _abrirPendFundirDetalle(`Sugerido para fundir — ${d}/${m}/${y}`, { filas: _pendFundirFilasColada(ciclo) });
 }
 
 // Un segmento como pill solida (fondo de color, texto blanco) para la hoja
 // impresa -- los badges semitransparentes de pantalla se ven lavados sobre
 // papel blanco. Mismo split resto/Batiplane que en pantalla.
-function _pendFundirImpPill(seg, colorResto, colorBat) {
+function _pendFundirImpPill(seg, colorResto, colorBat, unidad = 'OT') {
   if (!seg || !seg.ots) return '';
   const pill = (n, kg, color) => `<span style="display:inline-block;background:${color};color:#fff;border-radius:3px;
-    padding:1px 5px;margin:1px 3px 1px 0;font-size:10px;font-weight:700;white-space:nowrap">${fmt(n)} OT &middot; ${fmtKg(kg)}</span>`;
+    padding:1px 5px;margin:1px 3px 1px 0;font-size:10px;font-weight:700;white-space:nowrap">${fmt(n)} ${unidad} &middot; ${fmtKg(kg)}</span>`;
   const restoOts = seg.ots - seg.batOts, restoKg = seg.kg - seg.batKg;
   return (restoOts > 0 ? pill(restoOts, restoKg, colorResto) : '')
     + (seg.batOts > 0 ? pill(seg.batOts, seg.batKg, colorBat) : '');
@@ -366,59 +1934,73 @@ function _pendFundirImpPill(seg, colorResto, colorBat) {
 // Vista anual impresa: una tabla Sem./Programado/Fundido por mes, igual que
 // en pantalla -- los meses sin ninguna semana con datos no se imprimen.
 function _imprimirCalendarioAnualHtml(año) {
-  const meses = _pendFundirCalAgruparAnual(año);
+  const verVencimiento = _pendFundirCalModo === 'vencimiento';
+  const plan = _pendFundirPlanSemanalHasta(_fechaISO(_pendFundirDiasDelMes(año, 11).at(-1)));
+  const meses = _pendFundirCalAgruparAnual(año, plan);
   return _CAL_MESES.map((nombre, i) => {
     const mesInfo = meses[i];
-    const tieneDatos = mesInfo.semanas.some(sem => sem.programado.ots || sem.fundido.ots);
+    const tieneDatos = mesInfo.alerta || mesInfo.semanas.some(sem => sem.inicial.ots || sem.programado.ots || sem.fundido.ots || sem.entregado.ots);
     if (!tieneDatos) return '';
     const filas = mesInfo.semanas.map((sem) => `<tr>
-        <td style="font-weight:${sem.vencido ? '700' : '400'};color:${sem.vencido ? '#c62828' : '#333'}">${sem.diaMin === sem.diaMax ? sem.diaMin : sem.diaMin + '-' + sem.diaMax}${sem.vencido ? ' &#9888;' : ''}</td>
+        <td style="font-weight:${sem.vencido ? '700' : '400'};color:${sem.vencido ? '#c62828' : '#333'}">${_pendFundirRangoSemanaHtml(sem)}${sem.vencido ? ' &#9888;' : ''}</td>
         <td>${_pendFundirImpPill(sem.programado, _COLOR_PROGRAMADO_PRINT, _COLOR_PROGRAMADO_BATIPLANE_PRINT)}</td>
-        <td>${_pendFundirImpPill(sem.fundido, _COLOR_FUNDIDO_PRINT, _COLOR_FUNDIDO_BATIPLANE_PRINT)}</td>
+        ${verVencimiento ? `
+          <td>${_pendFundirImpPill(sem.fundido, _COLOR_FUNDIDO_PRINT, _COLOR_FUNDIDO_BATIPLANE_PRINT)}</td>
+          <td>${_pendFundirImpPill(sem.entregado, _COLOR_ENTREGADO_PRINT, _COLOR_ENTREGADO_BATIPLANE_PRINT)}</td>` : ''}
+        <td>${_pendFundirFmtNecesarias(sem.necesarias)}${sem.alerta ? ' &#9888;' : ''}</td>
       </tr>`).join('');
     return `<div class="p-mes">
       <h3>${nombre}${mesInfo.vencido ? ' <span style="color:#c62828;font-size:11px">&#9888; vencido</span>' : ''}</h3>
-      <table><thead><tr><th style="width:50px">Sem.</th><th>Programado</th><th>Fundido</th></tr></thead>
-      <tbody>${filas}</tbody></table>
+      <table><thead><tr><th style="width:50px">Sem.</th><th>Programado</th>${verVencimiento ? '<th>Fundido</th><th>Entregadas</th>' : ''}<th>Fundiciones por semana</th></tr></thead>
+      <tbody>${filas}</tbody>
+      ${mesInfo.totalNecesarias > 0 ? `<tfoot><tr><td colspan="${verVencimiento ? 5 : 3}" style="text-align:right;font-weight:700">Total de ${nombre.toLowerCase()} · ${_pendFundirFmtNecesarias(mesInfo.totalNecesarias)} fundiciones</td></tr></tfoot>` : ''}
+      </table>
     </div>`;
   }).filter(Boolean).join('');
 }
 
-// Vista mensual impresa: la misma grilla de 7 columnas que en pantalla.
+// La impresión usa el mismo rango y los mismos totales semanales que la grilla.
 function _imprimirCalendarioMensualHtml(año, mes) {
-  const porFecha = new Map((_pendFundirCalData.dias || []).map(d => [d.fecha, d]));
-  const primerDia = new Date(año, mes, 1);
-  const ultimoDia = new Date(año, mes + 1, 0);
-  const offsetInicio = (primerDia.getDay() + 6) % 7;
-  const totalDias = ultimoDia.getDate();
-  const hoyStr = _fechaISO(new Date());
-
-  let celdas = '';
-  for (let i = 0; i < offsetInicio; i++) celdas += '<td class="p-cal-vacia"></td>';
-  for (let dia = 1; dia <= totalDias; dia++) {
-    const fechaStr = _fechaISO(new Date(año, mes, dia));
-    const d = porFecha.get(fechaStr);
-    const vencida = fechaStr < hoyStr && d && d.programado.ots > 0;
-    celdas += `<td class="p-cal-celda">
-      <div style="font-weight:700;color:${vencida ? '#c62828' : '#333'};font-size:11px">${dia}${vencida ? ' &#9888;' : ''}</div>
-      ${d ? _pendFundirImpPill(_pendFundirCalNormSeg(d.programado), _COLOR_PROGRAMADO_PRINT, _COLOR_PROGRAMADO_BATIPLANE_PRINT) : ''}
-      ${d ? '<br>' : ''}
-      ${d ? _pendFundirImpPill(_pendFundirCalNormSeg(d.fundido), _COLOR_FUNDIDO_PRINT, _COLOR_FUNDIDO_BATIPLANE_PRINT) : ''}
-    </td>`;
-    if ((offsetInicio + dia) % 7 === 0) celdas += '</tr><tr>';
+  const verVencimiento = _pendFundirCalModo === 'vencimiento';
+  const porFecha = _pendFundirAgruparPorFechaEfectiva(_pendFundirCalData.dias, verVencimiento);
+  if (!verVencimiento) _pendFundirMoverPorFechaEfectiva(porFecha, _pendFundirSecuenciaColadas);
+  const fundidas = verVencimiento ? _pendFundirFundidoPorFechaLiteral(_pendFundirCalData.dias) : null;
+  const entregadas = verVencimiento ? _pendFundirCalData.entregadas : null;
+  const dias = _pendFundirDiasDelMes(año, mes);
+  const plan = _pendFundirPlanDelMes(dias, porFecha);
+  const semanas = [];
+  let totalSemanas = 0;
+  for (let i = 0; i < dias.length; i += 7) {
+    const celdas = dias.slice(i, i + 7).map(fecha => {
+      const fechaStr = _fechaISO(fecha);
+      const fueraMes = fecha.getMonth() !== mes;
+      const dia = porFecha.get(fechaStr);
+      const vencido = dia?.inicial.vencidas || dia?.programado.vencidas;
+      const etiqueta = fueraMes ? fecha.getDate() + ' ' + _CAL_MESES[fecha.getMonth()].slice(0, 3).toLowerCase() : fecha.getDate();
+      return `<td class="p-cal-celda${fueraMes ? ' p-cal-fuera-mes' : ''}" data-fecha="${fechaStr}">
+        <div style="font-weight:700;color:${vencido ? '#c62828' : '#333'};font-size:11px">${etiqueta}${vencido ? ' &#9888;' : ''}</div>
+        ${_pendFundirImpPill(_pendFundirCalNormSeg(dia?.inicial), _COLOR_INICIAL_PRINT, _COLOR_INICIAL_BATIPLANE_PRINT)}
+        ${_pendFundirImpPill(_pendFundirCalNormSeg(dia?.programado), _COLOR_PROGRAMADO_PRINT, _COLOR_PROGRAMADO_BATIPLANE_PRINT)}
+        ${_pendFundirImpPill(_pendFundirCalNormSeg(fundidas?.get(fechaStr)), _COLOR_FUNDIDO_PRINT, _COLOR_FUNDIDO_BATIPLANE_PRINT)}
+        ${_pendFundirImpPill(_pendFundirCalNormSeg(entregadas?.[fechaStr]), _COLOR_ENTREGADO_PRINT, _COLOR_ENTREGADO_BATIPLANE_PRINT, 'entregadas')}
+      </td>`;
+    });
+    const semana = plan.get(_pendFundirClaveSemanaISO(_fechaISO(dias[i + 3])));
+    const necesarias = semana?.necesarias || 0;
+    totalSemanas += necesarias;
+    semanas.push(`<tr>${celdas.join('')}<td class="p-cal-fundiciones">${_pendFundirFmtNecesarias(necesarias)}${semana?.atrasado ? ' &#9888;' : ''}</td></tr>`);
   }
-  const restante = (7 - ((offsetInicio + totalDias) % 7)) % 7;
-  for (let i = 0; i < restante; i++) celdas += '<td class="p-cal-vacia"></td>';
 
   return `<table class="p-cal-grid">
-    <thead><tr>${_CAL_DIAS_SEMANA.map(d => `<th>${d}</th>`).join('')}</tr></thead>
-    <tbody><tr>${celdas}</tr></tbody>
+    <thead><tr>${_pendFundirDiasSemanaOrdenadas().map(d => `<th>${d}</th>`).join('')}<th>Fundiciones por semana</th></tr></thead>
+    <tbody>${semanas.join('')}</tbody>
+    <tfoot><tr><th colspan="7">Total de las semanas visibles</th><th>${_pendFundirFmtNecesarias(totalSemanas)}</th></tr></tfoot>
   </table>`;
 }
 
 function _imprimirPendFundirCalendario() {
   if (!_pendFundirCalData) { alert('Esperá a que termine de cargar el calendario.'); return; }
-  const now = new Date().toLocaleString('es-AR');
+  const now = fmtFechaHora(new Date(), true);
   const año = _pendFundirCalCursor.getFullYear();
   const esAnual = _pendFundirCalVista === 'año';
   const titulo = esAnual ? `Calendario ${año}` : `Calendario ${_CAL_MESES[_pendFundirCalCursor.getMonth()]} ${año}`;
@@ -446,8 +2028,12 @@ h1{font-size:17px;font-weight:700;color:#333;margin-bottom:3px}
   border-bottom:1px solid #ccc;padding:2px 4px}
 .p-mes td{padding:3px 4px;border-bottom:1px solid #eee;vertical-align:top;font-size:11px}
 .p-cal-grid th{text-align:center;padding:4px}
-.p-cal-grid td{border:1px solid #eee;vertical-align:top;padding:4px;height:70px;width:14.28%}
-.p-cal-vacia{background:#fafafa}
+.p-cal-grid td{border:1px solid #eee;vertical-align:top;padding:4px;height:70px;width:12.5%}
+.p-cal-fuera-mes{background:#f4f4f4}
+.p-cal-grid td.p-cal-fundiciones{text-align:center;vertical-align:middle;font-weight:700}
+.p-cal-grid tfoot th{font-size:11px;text-transform:none;color:#222;background:#eee;border-top:2px solid #ccc}
+.p-cal-grid tfoot th:first-child{text-align:right}
+.p-cal-celda span{white-space:normal!important}
 @media print{body{padding:0}@page{margin:12mm;size:A4 ${esAnual ? 'landscape' : 'portrait'}}}
 </style></head><body>
 <h1>${titulo}</h1>
@@ -483,14 +2069,96 @@ async function _abrirPendFundirDetalle(titulo, filtros) {
   if (tituloEl) tituloEl.textContent = titulo;
   if (imprimirBtn) imprimirBtn.style.display = '';
   if (modal) modal.classList.add('open');
+
+  if (filtros.filas) {
+    _pendFundirDetalleRows = filtros.filas;
+    _renderPendFundirDetalle();
+    return;
+  }
+
   if (body) body.innerHTML = '<div class="loading">Cargando...</div>';
 
+  // filtros.fecha puede venir como array (varios días no laborables y/o
+  // vencidos que corrieron al mismo día hábil, ver _pendFundirCalAbrirDia)
+  // -- se pide cada fecha por separado (el endpoint solo acepta una) y se
+  // juntan. La primera es siempre la fecha propia de la celda tocada
+  // (_pendFundirFechasQueMapeanA la pone primero); las demás son las que se
+  // corrieron hasta acá. Fundido NO se corre (ver _pendFundirAgruparPorFechaEfectiva
+  // -- "los fundidos no es necesario correrlos") así que de esas fechas
+  // extra solo suman Inicial/Programado, nunca Fundido -- si no, la lista
+  // traía más Fundido del que la celda en pantalla realmente agrega.
+  const { fechaEntregadas, ...filtrosBackend } = filtros;
+  const esSugerido = _pendFundirCalModo !== 'vencimiento';
   let rows;
-  try { rows = await api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({ meses: _pendFundirMeses, ...filtros })); }
-  catch (e) { if (body) body.innerHTML = '<div class="empty">No se pudo cargar</div>'; return; }
+  try {
+    if (Array.isArray(filtrosBackend.fecha)) {
+      const { fecha: fechas, ...resto } = filtrosBackend;
+      const entregadas = fechaEntregadas
+        ? api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({
+            meses: _pendFundirMeses, fecha: fechaEntregadas, solo_entregadas: true,
+          }))
+        : Promise.resolve([]);
+      const [filasEntregadas, propia, ...extras] = await Promise.all([
+        entregadas,
+        ...fechas.map(fecha =>
+          api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({ ...resto, meses: _pendFundirMeses, fecha }))
+        ),
+      ]);
+      rows = propia.concat(...extras.map(filas => filas.filter(r => r.estado !== 'F')), filasEntregadas);
+    } else {
+      rows = await api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({ meses: _pendFundirMeses, ...filtrosBackend }));
+    }
+  } catch (e) { if (body) body.innerHTML = '<div class="empty">No se pudo cargar</div>'; return; }
+
+  // Lo que la secuencia de coladas sugeridas ya se llevó de este día a su
+  // propio día de colada (ver _pendFundirMoverPorFechaEfectiva, que ya le
+  // restó el kg al badge de ESTA celda) no vuelve a aparecer en su lista de
+  // origen -- si no, el badge (restado) y esta lista (sin filtrar) mostrarían
+  // números distintos para la misma celda. Solo aplica a un clic de fecha
+  // (_pendFundirCalAbrirDia) -- un clic de barra por código/estado no es una
+  // celda del calendario, esas OT no se "mueven" ahí.
+  // Y solo en modo "sugerido": _pendFundirSecuenciaColadas queda cargada en
+  // caché aunque se esté viendo "por vencimiento" (el dispatcher la pide
+  // igual, por si se vuelve a sugerido), así que sin este chequeo de modo
+  // esta resta se aplicaba SIEMPRE -- en vencimiento, donde el badge muestra
+  // el total literal sin ninguna resta, le sacaba de la lista justo las OT
+  // "Programado" que la secuencia real ya asignó a algún día de colada,
+  // aunque en este modo nunca se "movieron" de su fecha de vencimiento.
+  if (filtros.fecha && esSugerido) {
+    const idsMovidas = _pendFundirOtIdsClaimedPorSecuencia();
+    rows = rows.filter(r => (r.estado || '').toUpperCase() !== 'F' && !idsMovidas.has(r.ot_id));
+  }
 
   _pendFundirDetalleRows = rows;
   _renderPendFundirDetalle();
+}
+
+function _otEstaVencida(fechaPrevista, estado) {
+  return !!fechaPrevista && !['K', 'D', 'A', 'B'].includes((estado || '').toUpperCase())
+    && fechaPrevista.slice(0, 10) < _fechaISO(new Date());
+}
+
+// Marca cada OT según su propia fecha de entrega real (no la de la celda
+// donde terminó mostrándose, que puede estar corrida) -- pedido explícito
+// del usuario: franja roja para la que todavía no venció pero cae en un día
+// no laborable (se va a vencer porque no hay cómo fundirla justo ESE día,
+// se corre sola) y punta negra para la que ya venció de verdad. Fundido no
+// se marca (ya se fundió, no hay nada que "vencer").
+function _pendFundirMarcaVencimientoOT(r) {
+  if (!r.fechaprevista || r.estado === 'F' || r.entregada) return '';
+  const fecha = r.fechaprevista.slice(0, 10);
+  const hoyStr = _fechaISO(new Date());
+  if (fecha < hoyStr) return 'vencida';
+  if (!_pendFundirEsHabil(fecha)) return 'por-vencer';
+  return '';
+}
+
+// Mismo look que otEstadoTag (index.html) -- un pill con el color de
+// _OT_COLOR_LETRA, para que el estado de cada fila del detalle se vea igual
+// que en Trabajos/Cargar moldeo en vez de texto plano sin color.
+function _pendFundirEstadoTagHtml(codigo, label) {
+  const color = _OT_COLOR_LETRA[codigo] || '#8b949e';
+  return `<span class="tag" style="background:${color}22;color:${color};border:1px solid ${color}55">${_pendFundirEsc(label || codigo || '—')}</span>`;
 }
 
 function _renderPendFundirDetalle() {
@@ -502,36 +2170,55 @@ function _renderPendFundirDetalle() {
   const totalPz = rows.reduce((s, r) => s + (r.pendientes || 0), 0);
   const totalKg = rows.reduce((s, r) => s + (r.kg_pendientes || 0), 0);
   const totalPesos = rows.reduce((s, r) => s + (r.pesos_pendientes || 0), 0);
-  const hayVarios = new Set(rows.map(r => r.estado)).size > 1;
-  // Solo Inicial/Programado se pueden ocultar (misma regla que valida el
-  // backend en POST /api/trabajos_ocultos) -- Fundido no ofrece el botón.
-  const puedeOcultar = r => r.estado === 'I' || r.estado === 'P';
-
   body.innerHTML = `
     <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
       ${fmt(rows.length)} OT${rows.length !== 1 ? 's' : ''} &middot; ${fmt(totalPz)} piezas &middot; ${fmtKg(totalKg)} &middot; ${fmtPesos(totalPesos)}
     </div>
-    <div class="tbl-wrap">
+    <div style="display:flex;gap:14px;font-size:10px;color:var(--muted);margin-bottom:8px;flex-wrap:wrap">
+      <span><span class="pend-fundir-leyenda-punta pend-fundir-leyenda-rojo"></span> se va a vencer: cae en un d&iacute;a no laborable</span>
+      <span><span class="pend-fundir-leyenda-punta pend-fundir-leyenda-negro"></span> ya venci&oacute;</span>
+    </div>
+    ${_pendFundirTablaDetalleHtml(rows)}`;
+}
+
+function _pendFundirTablaDetalleHtml(rows, { esAlerta = false } = {}) {
+  if (!rows.length) return '<div class="empty">Sin OT para esta alerta.</div>';
+  const mostrarColada = rows.some(r => r.fecha_colada_sugerida);
+  const hayEntregadas = rows.some(r => r.entregada);
+  const mostrarEstado = esAlerta || hayEntregadas || new Set(rows.map(r => r.estado)).size > 1;
+  // Solo Inicial/Programado se pueden ocultar (misma regla que valida el
+  // backend en POST /api/trabajos_ocultos) -- Fundido no ofrece el botón.
+  const puedeOcultar = r => !r.entregada && (r.estado === 'I' || r.estado === 'P');
+
+  return `
+    <div class="tbl-wrap pend-fundir-tabla-ot">
       <table>
         <thead><tr>
-          <th>OT</th>${hayVarios ? '<th>Estado</th>' : ''}<th>Pieza</th><th>Material</th><th>Cliente</th>
-          <th style="text-align:right">Pend.</th><th style="text-align:right">Kg</th><th style="text-align:right">$</th><th>Entrega</th><th></th>
+          <th>OT</th>${mostrarEstado ? '<th>Estado</th>' : ''}<th>Pieza</th><th>Material</th><th>Cliente</th>
+          <th style="text-align:right">${hayEntregadas ? 'Piezas' : 'Pend.'}</th><th style="text-align:right">Kg</th>${esAlerta ? '' : '<th style="text-align:right">$</th>'}<th>Entrega</th>
+          ${mostrarColada ? '<th>Colada sugerida</th>' : ''}${esAlerta ? '' : '<th></th>'}
         </tr></thead>
-        <tbody>${rows.map(r => `
-          <tr class="tr-link" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${r.ot_id})">
-            <td><code style="color:var(--accent)">${String(r.ot_id).padStart(6, '0')}</code></td>
-            ${hayVarios ? `<td>${r.estado_label || '—'}</td>` : ''}
-            <td>${r.nombrepieza || '—'}</td>
-            <td>${r.material || '—'}</td>
-            <td>${r.cliente_nombre || '—'}${r.codigo_cliente === 'BA3' ? ' <span style="color:#7cc0f8;font-size:10px;font-weight:700">&#9679; Batiplane</span>' : ''}<div style="font-size:11px;color:var(--muted)">${r.codigo_cliente || ''}</div></td>
+        <tbody>${rows.map(r => {
+          const marca = _pendFundirMarcaVencimientoOT(r);
+          return `
+          <tr${esAlerta ? '' : ` class="tr-link" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${Number(r.ot_id)})"`}>
+            <td class="pend-fundir-td-ot${marca === 'vencida' ? ' pend-fundir-td-vencida' : marca === 'por-vencer' ? ' pend-fundir-ot-por-vencer' : ''}"><code style="color:${_OT_COLOR_LETRA[r.estado] || 'var(--accent)'}">${_pendFundirEsc(String(r.ot_id).padStart(6, '0'))}</code></td>
+            ${mostrarEstado ? `<td>${_pendFundirEstadoTagHtml(r.entregada ? 'K' : r.estado, r.estado_label)}</td>` : ''}
+            <td>${_pendFundirEsc(r.nombrepieza || '—')}</td>
+            <td>${_pendFundirEsc(r.codigo_material || '—')}</td>
+            <td>${_pendFundirEsc(r.cliente_nombre || '—')}${r.codigo_cliente === 'BA3' ? ' <span style="color:#7cc0f8;font-size:10px;font-weight:700">&#9679; Batiplane</span>' : ''}<div style="font-size:11px;color:var(--muted)">${_pendFundirEsc(r.codigo_cliente || '')}</div></td>
             <td style="text-align:right">${fmt(r.pendientes)}</td>
-            <td style="text-align:right">${r.kg_pendientes != null ? fmtKg(r.kg_pendientes) : '—'}</td>
-            <td style="text-align:right">${r.pesos_pendientes != null ? fmtPesos(r.pesos_pendientes) : '—'}</td>
-            <td style="font-size:11px;color:var(--muted)">${r.fechaprevista ? r.fechaprevista.slice(0, 10) : '—'}</td>
-            <td style="text-align:right">${puedeOcultar(r)
+            <td style="text-align:right">${r.sin_peso
+              ? '<span class="pend-fundir-aviso-sin-peso" title="Peso unitario sin cargar">Sin peso</span>'
+              : r.kg_pendientes != null ? fmtKg(r.kg_pendientes) : '—'}</td>
+            ${esAlerta ? '' : `<td style="text-align:right">${r.pesos_pendientes != null ? fmtPesos(r.pesos_pendientes) : '—'}</td>`}
+            <td class="pend-fundir-detalle-fecha" style="font-size:11px;color:var(--muted)">${fmtFechaCorta(r.fechaprevista)}</td>
+            ${mostrarColada ? `<td class="pend-fundir-detalle-fecha">${fmtFechaCorta(r.fecha_colada_sugerida)}</td>` : ''}
+            ${esAlerta ? '' : `<td style="text-align:right">${puedeOcultar(r)
               ? `<span onclick="event.stopPropagation();_pendFundirOcultarOT(${r.ot_id})" style="cursor:pointer;color:#e74c3c;font-weight:700;font-size:14px" title="Ocultar (OT trabada en Programado, corregir en Access)">&#10005;</span>`
-              : ''}</td>
-          </tr>`).join('')}
+              : ''}</td>`}
+          </tr>`;
+        }).join('')}
         </tbody>
       </table>
     </div>`;
@@ -547,7 +2234,7 @@ function _pendFundirRefrescarVista() {
   _renderPendienteFundirChart(_pendFundirIds.canvasId, _pendFundirIds.subtitleId, _pendFundirMeses).then(() => {
     if (!_pendFundirCalMode) return;
     _pendFundirCalData = null;
-    api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses: _pendFundirMeses }))
+    _pendFundirCargarCalendario(_pendFundirMeses)
       .then(d => { _pendFundirCalData = d; _renderPendFundirCalendario(_pendFundirIds.canvasId); })
       .catch(() => {});
   });
@@ -620,10 +2307,10 @@ function _renderPendFundirTrabadas() {
 
   const filasOlv = olv.length ? olv.map(r => `
     <tr class="tr-link" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${r.ot_id})">
-      <td><code style="color:var(--accent)">${String(r.ot_id).padStart(6, '0')}</code></td>
+      <td class="pend-fundir-td-vencida"><code style="color:var(--accent)">${String(r.ot_id).padStart(6, '0')}</code></td>
       <td>${r.nombrepieza || '—'}</td>
       <td>${r.cliente_nombre || '—'}</td>
-      <td style="font-size:11px;color:var(--muted)">${r.fechaprevista ? r.fechaprevista.slice(0, 10).split('-').reverse().join('/') : '—'}</td>
+      <td style="font-size:11px;color:var(--muted)">${fmtFechaCorta(r.fechaprevista)}</td>
       <td style="text-align:right"><span onclick="event.stopPropagation();_pendFundirOcultarOT(${r.ot_id})" style="cursor:pointer;color:#e74c3c;font-weight:700;font-size:14px" title="Ocultar (OT trabada en Programado, corregir en Access)">&#10005;</span></td>
     </tr>`).join('') : '<tr><td colspan="5" class="empty">Ninguna -- no hay OT Programadas hace más de un mes.</td></tr>';
 
@@ -633,7 +2320,7 @@ function _renderPendFundirTrabadas() {
       <td>${o.nombrepieza || '—'}</td>
       <td>${o.cliente_nombre || '—'}</td>
       <td style="text-align:right;font-weight:600;white-space:nowrap">${_cantidadPedidoProducidaHtml(o.cantidadpedida, o.cantidad_producida_cadena)}</td>
-      <td style="font-size:11px;color:var(--muted)">${o.oculto_en ? o.oculto_en.slice(0, 10).split('-').reverse().join('/') : '—'}</td>
+      <td style="font-size:11px;color:var(--muted)">${fmtFechaCorta(o.oculto_en)}</td>
       <td style="font-size:11px;color:var(--muted)">${o.oculto_por_nombre || (o.oculto_por_legajo != null ? 'Legajo ' + o.oculto_por_legajo : '—')}</td>
       <td style="text-align:right"><button class="page-btn" style="font-size:11px;padding:3px 8px" onclick="_pendFundirRestaurarOT(${o.trabajo_id})" title="Volver a mostrar">&#8635; Volver a mostrar</button></td>
     </tr>`).join('') : '<tr><td colspan="7" class="empty">Ninguna OT oculta.</td></tr>';
@@ -680,7 +2367,7 @@ async function _abrirPendFundirTrabadasModal() {
 function _imprimirPendFundirDetalle() {
   const rows = _pendFundirDetalleRows;
   if (!rows.length) return;
-  const now = new Date().toLocaleString('es-AR');
+  const now = fmtFechaHora(new Date(), true);
   const totalPz = rows.reduce((s, r) => s + (r.pendientes || 0), 0);
   const totalKg = rows.reduce((s, r) => s + (r.kg_pendientes || 0), 0);
   const totalPesos = rows.reduce((s, r) => s + (r.pesos_pendientes || 0), 0);
@@ -689,12 +2376,12 @@ function _imprimirPendFundirDetalle() {
       <td><strong>${String(r.ot_id).padStart(6, '0')}</strong></td>
       <td>${r.estado_label || r.estado || '—'}</td>
       <td>${r.nombrepieza || '—'}<div class="sub">${r.codigo_pieza || ''}</div></td>
-      <td>${r.material || '—'}</td>
+      <td>${r.codigo_material || '—'}</td>
       <td>${r.cliente_nombre || '—'}<div class="sub">${r.codigo_cliente || ''}</div></td>
       <td class="num">${fmt(r.pendientes)}</td>
       <td class="num">${r.kg_pendientes != null ? fmtKg(r.kg_pendientes) : '—'}</td>
       <td class="num">${r.pesos_pendientes != null ? fmtPesos(r.pesos_pendientes) : '—'}</td>
-      <td>${r.fechaprevista ? r.fechaprevista.slice(0, 10) : '—'}</td>
+      <td>${fmtFechaCorta(r.fechaprevista)}</td>
       <td class="obs"></td>
     </tr>`).join('');
 
@@ -711,7 +2398,7 @@ th,td{border:1px solid #ccc;padding:5px;vertical-align:top}.num{text-align:right
 </style></head><body>
 <h1>${_pendFundirDetalleTitulo}</h1>
 <div class="resumen">Impreso: ${now} · ${fmt(rows.length)} OTs · ${fmt(totalPz)} piezas · ${fmtKg(totalKg)} · ${fmtPesos(totalPesos)}</div>
-<table><thead><tr><th>OT</th><th>Estado</th><th>Pieza</th><th>Material</th><th>Cliente</th><th>Pend.</th><th>Kg</th><th>$</th><th>Vencimiento</th><th>Observaciones</th></tr></thead>
+<table><thead><tr><th>OT</th><th>Estado</th><th>Pieza</th><th>Material</th><th>Cliente</th><th>${rows.some(r => r.entregada) ? 'Piezas' : 'Pend.'}</th><th>Kg</th><th>$</th><th>Vencimiento</th><th>Observaciones</th></tr></thead>
 <tbody>${cuerpo}</tbody></table></body></html>`);
   w.document.close();
   setTimeout(() => w.print(), 500);
@@ -830,15 +2517,6 @@ const _reglaBarraPlugin = {
   },
 };
 Chart.register(_reglaBarraPlugin);
-
-// Orden fijo pedido para agrupar materiales visualmente (no alfabetico ni por
-// cantidad) -- cada sub-lista es un grupo con su propia llave y su kg total.
-// Los materiales que no figuran acá van al final, en su orden normal.
-const _PEND_FUNDIR_GRUPOS = [
-  ['5', '1', '3', '7'],
-  ['2', '1/2'],
-  ['10', '12', '13', '8'],
-];
 
 function _ordenarPorGrupos(data) {
   const porCodigo = new Map(data.map(d => [d.codigo, d]));
@@ -991,10 +2669,18 @@ function _pendFundirResumenTexto(chart, data, modo) {
   const totalKg  = data.reduce((s, d) => s + segTotal(d, 'kg_pendientes'), 0);
   const totalPesos = data.reduce((s, d) => s + segTotal(d, 'pesos_pendientes'), 0);
   const sufijoMonto = modo === 'kg' ? (' · ' + fmtKg(totalKg)) : modo === 'pesos' ? (' · ' + fmtPesos(totalPesos)) : '';
-  const resumenGrupo = (grupo, nombre) => nombre + ': ' + fmt(grupoTotal(grupo, 'ots')) + ' OT' + (grupoTotal(grupo, 'ots') !== 1 ? 's' : '')
-    + ' · ' + fmt(grupoTotal(grupo, 'piezas_pendientes')) + ' piezas'
-    + (modo === 'kg' ? ' · ' + fmtKg(grupoTotal(grupo, 'kg_pendientes'))
-       : modo === 'pesos' ? ' · ' + fmtPesos(grupoTotal(grupo, 'pesos_pendientes')) : '');
+  // Mismas clases/colores que los badges Inicial/Programado/Fundido del
+  // calendario (.cal-badge.cal-ini/cal-prog/cal-fund en pend_fundir.css) --
+  // pedido explicito del usuario para que este renglon se lea tan rapido
+  // como esas tags, en vez de ser un bloque de texto plano.
+  const _CLASE_RESUMEN_GRUPO = { inicial: 'cal-ini', programado: 'cal-prog', fundido: 'cal-fund' };
+  const resumenGrupo = (grupo, nombre) => {
+    const texto = nombre + ': ' + fmt(grupoTotal(grupo, 'ots')) + ' OT' + (grupoTotal(grupo, 'ots') !== 1 ? 's' : '')
+      + ' · ' + fmt(grupoTotal(grupo, 'piezas_pendientes')) + ' piezas'
+      + (modo === 'kg' ? ' · ' + fmtKg(grupoTotal(grupo, 'kg_pendientes'))
+         : modo === 'pesos' ? ' · ' + fmtPesos(grupoTotal(grupo, 'pesos_pendientes')) : '');
+    return `<span class="cal-badge ${_CLASE_RESUMEN_GRUPO[grupo]}">${texto}</span>`;
+  };
   const partes = [];
   if (inicialVisible) partes.push(resumenGrupo('inicial', 'Inicial'));
   if (progVisible) partes.push(resumenGrupo('programado', 'Programado'));
@@ -1014,7 +2700,7 @@ const _pendFundirSubtituloPlugin = {
   afterUpdate(chart, args, opts) {
     if (!opts || !opts.subtitleId) return;
     const sub = $id(opts.subtitleId);
-    if (sub) sub.textContent = _pendFundirResumenTexto(chart, opts.data, opts.modo);
+    if (sub) sub.innerHTML = _pendFundirResumenTexto(chart, opts.data, opts.modo);
   },
 };
 Chart.register(_pendFundirSubtituloPlugin);
@@ -1193,7 +2879,7 @@ function _imprimirPendienteFundir() {
   if (!ids || !data || !data.length) { alert('Esperá a que termine de cargar el gráfico.'); return; }
   const sub = ids.subtitleId ? $id(ids.subtitleId) : null;
   const subtitle = sub ? sub.textContent : '';
-  const now = new Date().toLocaleString('es-AR');
+  const now = fmtFechaHora(new Date(), true);
 
   // Grafico aparte para imprimir (fondo blanco, letra mas grande) en vez del
   // canvas de pantalla -- ese usa colores pensados para el tema oscuro de la

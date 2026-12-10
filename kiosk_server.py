@@ -1,10 +1,12 @@
 """kiosk_server.py — Servidor kiosk dedicado en puerto 50505 con proxy de API."""
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import httpx
 import uvicorn
+
+from asset_version import inject_asset_versions
 
 FRONTEND = Path(__file__).parent / "frontend"
 API_ORIGIN = "http://127.0.0.1:50504"
@@ -16,7 +18,8 @@ _client = httpx.AsyncClient(base_url=API_ORIGIN, timeout=30.0)
 
 @app.get("/")
 def root():
-    return FileResponse(FRONTEND / "kiosk.html", headers={"Cache-Control": "no-store"})
+    html = inject_asset_versions((FRONTEND / "kiosk.html").read_text(encoding="utf-8"), FRONTEND)
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 _HOP_BY_HOP = {

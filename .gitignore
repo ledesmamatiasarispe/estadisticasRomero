@@ -27,6 +27,13 @@ chk_out.txt
 _launcher.lock
 _version.txt
 
+# Claude Code -- override personal, no compartido
+.claude/settings.local.json
+
+# Credenciales (login de servicio contra otras apps, ej. Ajuste de Composición) --
+# nunca al repo.
+_secrets.json
+
 # Scratch/debug scripts (ad-hoc queries, no forman parte de la app)
 chk*.py
 

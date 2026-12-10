@@ -17,10 +17,10 @@
 //
 // Además de "colgar" un procedimiento dentro de la pantalla de otro módulo
 // (ver _procRegistrar/_procRenderPagina, que es lo que usa hoy Sinterizado),
-// este archivo arma su PROPIA pestaña principal del menú lateral
-// ("Procedimientos", permiso de página 'procedimientos' en _ALL_SECCIONES):
-// un listado de TODOS los procedimientos que la persona puede ver, de
-// cualquier módulo -- ver showProcedimientos más abajo.
+// este archivo provee el listado de TODOS los procedimientos que la persona
+// puede ver, de cualquier módulo -- hoy la sub-pestaña "Biblioteca" de la
+// pestaña fusionada "Documentos" (permiso de página 'documentos' en
+// _ALL_SECCIONES), ver docMainTab('biblioteca') en index.html.
 //
 // Dependencias que define index.html ANTES de usar esto: $id, setMain, api,
 // _esc, fmtFechaCorta, _AUTH. Los estilos se inyectan solos la primera vez
@@ -53,7 +53,12 @@ function _procEstilos() {
 .proc-vacio { color: var(--muted); font-size: 12px; padding: 10px 0; }
 .proc-anexo-link { color: var(--accent); text-decoration: underline dotted; cursor: pointer; }
 .proc-codigo-badge { display: inline-block; font-size: 11px; font-family: monospace; color: var(--accent); background: var(--accent-dim); border: 1px solid var(--accent); border-radius: 5px; padding: 2px 7px; margin-left: 8px; vertical-align: middle; }
-.proc-anexo-modal { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; z-index: 1000; padding: 16px; }
+/* z-index 3100, no 1000: este overlay puede abrirse desde ADENTRO de otro
+   popup ya abierto (ej. pvVerFichaETP desde el popup "Agregar ítem" de
+   Cargar PSP, #pv-modal en index.html, z-index 2000) -- con 1000 quedaba
+   atrás del que lo abrió en vez de encima. Por encima también de
+   pv-foto-modal (3000). */
+.proc-anexo-modal { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; z-index: 3100; padding: 16px; }
 .proc-anexo-modal-box { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; width: 420px; max-width: 100%; max-height: 80vh; overflow-y: auto; }
 .proc-anexo-form { border: 1px dashed var(--border); border-radius: 8px; padding: 12px; margin-top: 14px; }
 .proc-anexo-form input { margin-bottom: 6px; }
@@ -1952,14 +1957,21 @@ function _procCerrarEnviarModal() {
 }
 function _procAbrirEnviarModal() {
   _procCerrarEnviarModal();
+  // El tipo del documento decide si esto espera que otra persona apruebe
+  // (control de 4 ojos, ver _procedimientos_tipos.requiere_aprobacion) o
+  // publica directo -- el texto del modal tiene que ser honesto sobre cuál
+  // de los dos va a pasar, la llamada a la API es la misma en los dos casos.
+  const requiereAprobacion = _procActual ? _procActual.requiere_aprobacion !== false : true;
   const ov = document.createElement('div');
   ov.className = 'proc-anexo-modal';
   ov.innerHTML = `<div class="proc-anexo-modal-box">
-    <div class="card-title">Enviar a aprobaci&oacute;n</div>
-    <div class="proc-vacio" style="margin-bottom:8px">Explic&aacute; qu&eacute; cambiaste -- lo va a leer quien lo apruebe.</div>
+    <div class="card-title">${requiereAprobacion ? 'Enviar a aprobaci&oacute;n' : 'Guardar cambios'}</div>
+    <div class="proc-vacio" style="margin-bottom:8px">${requiereAprobacion
+      ? 'Explic&aacute; qu&eacute; cambiaste -- lo va a leer quien lo apruebe.'
+      : 'Explic&aacute; qu&eacute; cambiaste (queda en el historial) -- este tipo de documento no necesita que otra persona lo apruebe, se publica directo.'}</div>
     <textarea class="inp" id="proc-motivo-envio" style="width:100%;min-height:70px" placeholder="Ej: se corrigi&oacute; el paso 3 y se agreg&oacute; una foto"></textarea>
     <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
-      <button type="button" class="page-btn" id="proc-enviar-confirmar" onclick="_procConfirmarEnvio()">Enviar</button>
+      <button type="button" class="page-btn" id="proc-enviar-confirmar" onclick="_procConfirmarEnvio()">${requiereAprobacion ? 'Enviar' : 'Guardar'}</button>
       <button type="button" class="page-btn" onclick="_procCerrarEnviarModal()">Cancelar</button>
     </div>
   </div>`;
@@ -2064,6 +2076,53 @@ async function _procCargarPorCodigo(codigo) {
   catch (e) { return { error: _procMsgError(e) }; }
 }
 
+// ── Vínculo 1:1 desde OTRO módulo (crear si falta, o abrir tal cual) ───────
+// Mismo criterio que ya aplicó esta app en Sinterizado (ver el comentario de
+// _snRenderProcedimiento en sinterizado.js): el registro de otro módulo
+// (una devolución, una ETP, lo que sea) queda vinculado a un documento REAL
+// de Procedimientos por un código estable, nunca a una copia embebida de su
+// editor -- así el módulo consumidor no reimplementa nada de la máquina de
+// edición/aprobación, solo pide "dame o creá el documento con este código".
+// 'tipoSigla' es opcional: si se manda y ese tipo no existe todavía en el
+// catálogo compartido, se crea solo (ej. "SD"/"ET"), para que estos
+// documentos se distingan a simple vista de los PE/PG en la lista general.
+// Nunca lanza -- devuelve {error} si no se pudo crear, igual que
+// _procCargarPorCodigo.
+async function _procVincularAbrir({ codigo, titulo, seccionVer, tipoSigla, tipoNombre, seedBlocks }) {
+  const existente = await _procCargarPorCodigo(codigo);
+  if (!existente.error) return existente;
+  if (!_procPuedeEditar()) {
+    return { error: 'No tenés permiso para crear este documento (hace falta el permiso de editar procedimientos).' };
+  }
+  let tipo = null;
+  if (tipoSigla) {
+    try {
+      const tipos = await api('/api/procedimientos/tipos');
+      tipo = tipos.find(t => t.sigla === tipoSigla) || null;
+      if (!tipo) {
+        tipo = await api('/api/procedimientos/tipos', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sigla: tipoSigla, nombre: tipoNombre || tipoSigla }),
+        });
+      }
+    } catch (e) { tipo = null; } // si falla (ej. carrera con otro usuario creándolo), seguimos sin tipo asignado
+  }
+  try {
+    return await api('/api/procedimientos', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        codigo, titulo, seccion_ver: seccionVer, tipo_id: tipo ? tipo.id : null,
+        contenido: { blocks: seedBlocks || [] },
+      }),
+    });
+  } catch (e) {
+    // Carrera: otro usuario lo creó entre el chequeo de arriba y este POST -- ya existe, solo abrirlo.
+    const reintento = await _procCargarPorCodigo(codigo);
+    if (!reintento.error) return reintento;
+    return { error: _procMsgError(e) };
+  }
+}
+
 // ── Crear procedimiento nuevo (desde la pestaña principal) ─────────────────
 // Mismo permiso que el resto de "editar" (procedimientos_editar o admin).
 // Formulario chico (código/título/sección que lo puede ver) que arma un
@@ -2147,28 +2206,15 @@ async function _procCrearProcedimiento() {
   }
 }
 
-// ── Pestaña principal "Procedimientos" (menú lateral) ───────────────────────
+// ── Sub-pestaña "Biblioteca" de la pestaña fusionada "Documentos" ───────────
 // Listado de TODOS los procedimientos que la persona puede ver (de
 // cualquier módulo -- el backend ya filtra por seccion_ver, acá no hay que
 // repetir ese chequeo) + abrir uno para verlo/editar sus anexos, con el
 // mismo _procRegistrar/_procRenderPagina que usa Sinterizado embebido en su
-// propia pestaña. No depende de ningún estado de otro módulo.
-async function showProcedimientos() {
-  _procEstilos();
-  const tipos = _procPuedeEditar() ? '<button class="page-btn" style="font-size:12px;padding:3px 11px;border-radius:20px" onclick="_procTiposAbrir()" title="Crear, modificar o eliminar tipos de documento">&#9881; Tipos de documento</button>' : '';
-  setMain('<div class="sec-title" style="display:flex;align-items:center;gap:10px">&#128214; Procedimientos'
-    + tipos
-    + '<button class="page-btn" style="font-size:12px;padding:3px 11px;border-radius:20px" onclick="_procIniciarTour()" title="Ayuda">&#10067; Ayuda</button></div>'
-    + '<div id="proc-principal"><div class="loading">Cargando...</div></div>');
-  // Igual que en _procAbrirDesdeLista: el catálogo de tipos no hace falta
-  // para pintar la tabla (cada fila ya trae su tipo resuelto desde el
-  // backend) -- se dispara en paralelo, sin esperarlo, solo para cuando
-  // haga falta un selector (formulario "Nuevo procedimiento" o el modal de
-  // tipos).
-  if (_PROC_TIPOS_CATALOGO === null) _procCargarTiposCatalogo();
-  await _procCargarLista();
-  _procPintarLista();
-}
+// propia pestaña. El shell (header con "Tipos de documento"/"Ayuda" +
+// disparar _procCargarLista()/_procPintarLista()) vive ahora en
+// docMainTab('biblioteca') en index.html, no en una función propia de este
+// archivo -- este módulo no depende de ningún estado de otro.
 async function _procCargarLista() {
   try { _PROC_LISTA = await api('/api/procedimientos'); _PROC_LISTA_ERROR = null; }
   catch (e) { _PROC_LISTA = []; _PROC_LISTA_ERROR = _procMsgError(e); }
@@ -2219,7 +2265,7 @@ async function _procAbrirDesdeLista(codigo) {
   const titulo = (proc && proc.titulo) || 'Procedimiento';
   setMain(`<div class="sec-title">${_esc(titulo)} ${_procCodigoBadgeHtml(proc && proc.codigo)}</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button type="button" class="page-btn" onclick="go('procedimientos')">&larr; Volver a Procedimientos</button>
+      <button type="button" class="page-btn" onclick="irABibliotecaProcedimientos()">&larr; Volver a Procedimientos</button>
       ${_procPuedeEliminar(proc) ? '<button type="button" class="page-btn" onclick="_procEditorCodigoAbrir()">&#9998; Editar c&oacute;digo y tipo</button>' : ''}
       ${_procPuedeEliminar(proc) ? '<button type="button" class="page-btn" style="color:var(--red)" onclick="_procEliminar()">&#128465; Eliminar procedimiento</button>' : ''}
     </div>
@@ -2243,7 +2289,7 @@ async function _procEliminar() {
   if (!confirm('¿Eliminar el procedimiento "' + (_procActual.titulo || '') + '"?\n\nDeja de verse en la lista y en cualquier pantalla que lo use. No se puede deshacer desde acá.')) return;
   try {
     await api('/api/procedimientos/' + _procActual.id, { method: 'DELETE' });
-    go('procedimientos');
+    irABibliotecaProcedimientos();
   } catch (e) {
     alert('No se pudo eliminar: ' + _procMsgError(e));
   }
@@ -2311,7 +2357,11 @@ async function _procEditorCodigoGuardar() {
 // ── Tipos de documento (catálogo propio, pedido explícito) ──────────────────
 // Crear/modificar/eliminar sus propios tipos (ej. "PE" Procedimiento
 // Específico, "PG" Procedimiento General) -- modal aparte, botón en la
-// pestaña principal (ver showProcedimientos). Edición inline fila por fila
+// sub-pestaña "Biblioteca" (ver docMainTab('biblioteca') en index.html).
+// Cada tipo también decide si sus documentos necesitan que otra persona
+// apruebe los cambios (requiere_aprobacion, pedido explícito) o publican
+// directo -- ver _proc_aplicar_borrador/post_procedimiento_borrador_enviar
+// en main.py. Edición inline fila por fila
 // (_procTiposEditandoId) en vez de un formulario aparte por fila: son pocas
 // filas y cada una es solo sigla+nombre, no amerita la complejidad de un
 // editor por bloques como el del documento en sí. Eliminar un tipo en uso
@@ -2348,6 +2398,9 @@ function _procTiposModalHtml() {
   const filas = (_PROC_TIPOS_CATALOGO || []).map(t => _procTiposEditandoId === t.id ? `<div class="pv-row" style="margin-bottom:4px">
       <input class="inp" id="proc-tipo-edit-sigla" type="text" placeholder="Sigla" style="width:80px" value="${_esc(t.sigla)}">
       <input class="inp" id="proc-tipo-edit-nombre" type="text" placeholder="Nombre" style="flex:1" value="${_esc(t.nombre)}">
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap">
+        <input type="checkbox" id="proc-tipo-edit-aprobacion" ${t.requiere_aprobacion !== false ? 'checked' : ''}> Requiere aprobaci&oacute;n
+      </label>
       <button type="button" class="page-btn" onclick="_procTiposGuardarEdicion(${t.id})">Guardar</button>
       <button type="button" class="page-btn" onclick="_procTiposCancelarEdicion()">Cancelar</button>
     </div>
@@ -2355,20 +2408,24 @@ function _procTiposModalHtml() {
     : `<div class="pv-row" style="margin-bottom:4px;align-items:center">
       <span class="proc-codigo-badge">${_esc(t.sigla)}</span>
       <span style="flex:1;font-size:13px">${_esc(t.nombre)}</span>
+      ${t.requiere_aprobacion === false ? '<span style="font-size:11px;color:var(--muted)" title="Guardar publica directo, sin que otra persona apruebe">&#128275; sin aprobaci&oacute;n</span>' : ''}
       <button type="button" class="page-btn" style="padding:2px 8px" onclick="_procTiposEditar(${t.id})" title="Modificar">&#9998;</button>
       <span class="sn-quitar" title="Eliminar tipo" onclick="_procTiposEliminar(${t.id})">&times;</span>
     </div>`
   ).join('');
   const nuevoForm = _procTiposMostrarNuevo
-    ? `<div class="pv-row" style="margin-top:8px">
+    ? `<div class="pv-row" style="margin-top:8px;align-items:center">
         <input class="inp" id="proc-tipo-nuevo-sigla" type="text" placeholder="Sigla" style="width:80px">
         <input class="inp" id="proc-tipo-nuevo-nombre" type="text" placeholder="Nombre" style="flex:1">
+        <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap">
+          <input type="checkbox" id="proc-tipo-nuevo-aprobacion" checked> Requiere aprobaci&oacute;n
+        </label>
         <button type="button" class="page-btn" onclick="_procTiposCrear()">Agregar</button>
       </div>
       <div id="proc-tipo-nuevo-error" style="color:var(--red);font-size:12px;margin-top:4px"></div>`
     : `<button type="button" class="page-btn" style="margin-top:8px" onclick="_procTiposAbrirNuevo()">&#10133; Agregar tipo</button>`;
   return `<div class="card-title">Tipos de documento</div>
-    <div class="proc-vacio" style="margin-bottom:8px">Clasifican cada documento (ej. "PE" Procedimiento Espec&iacute;fico, "PG" Procedimiento General) -- elegibles desde "Nuevo procedimiento" o desde "Editar c&oacute;digo y tipo".</div>
+    <div class="proc-vacio" style="margin-bottom:8px">Clasifican cada documento (ej. "PE" Procedimiento Espec&iacute;fico, "PG" Procedimiento General) -- elegibles desde "Nuevo procedimiento" o desde "Editar c&oacute;digo y tipo". "Requiere aprobaci&oacute;n" decide si Guardar necesita que OTRA persona apruebe el cambio (control de 4 ojos) o publica directo -- pens&aacute;do para notas operativas (ej. seguimiento de una devoluci&oacute;n) que no necesitan ese control.</div>
     ${filas || '<div class="proc-vacio">Todav&iacute;a no hay ningun tipo cargado.</div>'}
     ${nuevoForm}
     <div style="margin-top:12px"><button type="button" class="page-btn" onclick="_procCerrarTiposModal()">Cerrar</button></div>`;
@@ -2377,10 +2434,11 @@ async function _procTiposCrear() {
   if (_procTourActivo) return;
   const sigla = (($id('proc-tipo-nuevo-sigla') || {}).value || '').trim();
   const nombre = (($id('proc-tipo-nuevo-nombre') || {}).value || '').trim();
+  const requiere_aprobacion = !!($id('proc-tipo-nuevo-aprobacion') || {}).checked;
   const err = $id('proc-tipo-nuevo-error');
   if (!sigla || !nombre) { if (err) err.textContent = 'Hace falta la sigla y el nombre.'; return; }
   try {
-    const creado = await api('/api/procedimientos/tipos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sigla, nombre }) });
+    const creado = await api('/api/procedimientos/tipos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sigla, nombre, requiere_aprobacion }) });
     _PROC_TIPOS_CATALOGO = (_PROC_TIPOS_CATALOGO || []).concat([creado]).sort((a, b) => a.sigla.localeCompare(b.sigla));
     _procTiposMostrarNuevo = false;
     _procTiposRefrescar();
@@ -2392,10 +2450,11 @@ async function _procTiposGuardarEdicion(tid) {
   if (_procTourActivo) return;
   const sigla = (($id('proc-tipo-edit-sigla') || {}).value || '').trim();
   const nombre = (($id('proc-tipo-edit-nombre') || {}).value || '').trim();
+  const requiere_aprobacion = !!($id('proc-tipo-edit-aprobacion') || {}).checked;
   const err = $id('proc-tipo-edit-error');
   if (!sigla || !nombre) { if (err) err.textContent = 'Hace falta la sigla y el nombre.'; return; }
   try {
-    const actualizado = await api('/api/procedimientos/tipos/' + tid, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sigla, nombre }) });
+    const actualizado = await api('/api/procedimientos/tipos/' + tid, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sigla, nombre, requiere_aprobacion }) });
     const idx = (_PROC_TIPOS_CATALOGO || []).findIndex(t => t.id === tid);
     if (idx !== -1) _PROC_TIPOS_CATALOGO[idx] = actualizado;
     _procTiposEditandoId = null;
@@ -2589,7 +2648,7 @@ function _procIniciarTour() {
       _procEditor = null;
       _procActual = null;
       _procContenedorId = null;
-      showProcedimientos(); // recarga la lista de verdad, sin la fila de ejemplo
+      _procCargarLista().then(_procPintarLista); // recarga la lista de verdad, sin la fila de ejemplo
     },
   });
 }

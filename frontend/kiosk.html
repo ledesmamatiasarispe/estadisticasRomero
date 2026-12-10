@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es-AR">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Kiosk — Fundición José Romero</title>
 <script src="/js/vendor/chart.min.js"></script>
+<script src="/js/fechas.js"></script>
 <script src="/js/pend_fundir.js?v=20260909-1"></script>
 <script src="/js/tendencia.js?v=20260917-3"></script>
 <link rel="stylesheet" href="/css/pend_fundir.css">
@@ -599,11 +600,11 @@ function _kioskPageVenc(slide, rows, emptyMsg) {
     const neta = prod - rech;
     const netaColor = (neta >= ped && ped > 0) ? 'var(--green)' : 'var(--accent)';
     const prodOk = (prod >= ped && ped > 0) ? ' prod-ok' : '';
-    return `<tr class="${cls}${prodOk}">
+    return `<tr class="${cls}${prodOk}${dias < 0 ? ' fila-vencida' : ''}">
       <td><div style="font-weight:600">${r.cliente_nombre||'—'}</div></td>
       <td><div>${r.nombrepieza||'—'}</div>${r.codigo_pieza?'<div style="font-size:12px;color:var(--muted)">'+r.codigo_pieza+'</div>':''}</td>
       <td style="text-align:right;font-weight:600;white-space:nowrap">${ped}${prod>0?' / <span style="color:'+netaColor+'">'+neta+'</span>':''}${rech>0?'<span style="font-size:11px;color:var(--red)"> −'+rech+'</span>':''}</td>
-      <td style="white-space:nowrap">${r.fecha_entrega||'—'}</td>
+      <td style="white-space:nowrap">${fmtFechaCorta(r.fecha_entrega)}</td>
       <td style="text-align:right">${diasLabel}</td>
     </tr>`;
   }).join('');
@@ -623,7 +624,7 @@ function _kioskPageEnt(slide, rows) {
       <td><div>${r.nombrepieza||'—'}</div>${r.codigo_pieza?'<div style="font-size:12px;color:var(--muted)">'+r.codigo_pieza+'</div>':''}</td>
       <td style="text-align:right">${r.tot_entregada} / <span style="color:var(--muted)">${r.cantidadpedida}</span></td>
       <td style="text-align:right"><span class="${pct>=100?'c-green':pct>=50?'c-yellow':'c-red'}">${pct}%</span></td>
-      <td style="white-space:nowrap;color:var(--muted)">${(r.fecha_entrega||'').slice(0,10)}</td>
+      <td style="white-space:nowrap;color:var(--muted)">${fmtFechaCorta(r.fecha_entrega)}</td>
     </tr>`;
   }).join('');
   return _kioskWrap(slide, 'últimos 90 días', kpis,
@@ -717,7 +718,7 @@ function _kioskPagePedidos(slide, data) {
   if (!rows.length) return _kioskWrap(slide, '', kpis, '<div class="empty-ktv">Sin pedidos</div>');
   const tbody = rows.map(r => `<tr>
     <td><code style="color:var(--accent);font-size:14px">${r.nropedido||r.idpedido}</code></td>
-    <td style="color:var(--muted);font-size:13px">${(r.fechapedido||'').slice(0,10)}</td>
+    <td style="color:var(--muted);font-size:13px">${fmtFechaCorta(r.fechapedido)}</td>
     <td><div style="font-weight:600">${r.cliente_nombre||r['códigocliente']}</div><div style="font-size:12px;color:var(--muted)">${r['códigocliente']||''}</div></td>
     <td>${estadoTag(r.estadopedido,r.estado_label)}</td>
     <td style="text-align:right;color:var(--muted)">${r.n_items}</td>
@@ -732,7 +733,7 @@ function _kioskPageRemitos(slide, data) {
   if (!rows.length) return _kioskWrap(slide, '', kpis, '<div class="empty-ktv">Sin remitos</div>');
   const tbody = rows.map(r => `<tr>
     <td><code style="color:var(--accent);font-size:14px">${r.idnroremito}</code></td>
-    <td style="color:var(--muted);font-size:13px">${(r.fecharemito||'').slice(0,10)}</td>
+    <td style="color:var(--muted);font-size:13px">${fmtFechaCorta(r.fecharemito)}</td>
     <td><div style="font-weight:600">${r.cliente_nombre||r['códigocliente']}</div><div style="font-size:12px;color:var(--muted)">${r['códigocliente']||''}</div></td>
     <td style="text-align:right;font-weight:600">${fmt(r.total_piezas)}</td>
     <td>${r.marcacontrolado==='True'||r.marcacontrolado===1?'<span class="tag tag-g">✓</span>':'<span class="tag tag-m">Pendiente</span>'}</td>
@@ -746,9 +747,9 @@ function _kioskPageTrabajos(slide, data) {
   const s = data.summary||{};
   const kpis = _kioskKpi('Total OTs', fmt(data.total||0), 'c-blue') + _kioskKpi('Producidas', fmt(s.producidas||0), 'c-blue') + _kioskKpi('Rechazadas', fmt(s.rechazadas||0), 'c-yellow') + _kioskKpi('Entregadas', fmt(s.entregadas||0), 'c-green');
   if (!rows.length) return _kioskWrap(slide, '', kpis, '<div class="empty-ktv">Sin trabajos</div>');
-  const tbody = rows.map(r => `<tr>
+  const tbody = rows.map(r => `<tr${_otEstaVencida(r.fechaprevista, r.estadotrabajo) ? ' class="fila-vencida"' : ''}>
     <td><code style="color:var(--accent);font-size:14px">${String(r.iditemtrabajo).padStart(6,'0')}</code></td>
-    <td style="color:var(--muted);font-size:13px">${(r.fechaprevista||'').slice(0,10)||'—'}</td>
+    <td style="color:var(--muted);font-size:13px">${fmtFechaCorta(r.fechaprevista)}</td>
     <td><div style="font-size:13px">${r.cliente_nombre||r.codigo_cliente||'—'}</div></td>
     <td><div>${r.nombrepieza||'—'}</div>${r.codigo_pieza?'<div style="font-size:12px;color:var(--muted)">'+r.codigo_pieza+'</div>':''}</td>
     <td style="text-align:right">${r.cantidadproducida??'—'}</td>
@@ -1022,7 +1023,7 @@ function _kioskPageProbeta(slide, rows) {
       <td style="font-size:13px">${r.cliente_nombre || '—'}</td>
       <td style="font-size:12px;white-space:nowrap">${matCell}</td>
       <td style="text-align:right">${r.cantidad || '—'}</td>
-      <td style="white-space:nowrap;font-size:13px">${r.fecha_entrega || '—'}</td>
+      <td style="white-space:nowrap;font-size:13px">${fmtFechaCorta(r.fecha_entrega)}</td>
       <td style="text-align:right">${diasLabel}</td>
     </tr>`;
   }).join('');
@@ -1204,7 +1205,7 @@ function _kioskAlertRender() {
   const txt = $id('kiosk-alert-text'), cnt = $id('kiosk-alert-counter');
   if (!txt || !_kioskAlerts.length) return;
   const a = _kioskAlerts[_kioskAlertIdx];
-  const fechaLabel = a.fecha_entrega ? '  ·  Entrega: ' + a.fecha_entrega : '';
+  const fechaLabel = a.fecha_entrega ? '  ·  Entrega: ' + fmtFechaCorta(a.fecha_entrega) : '';
   const matParts = [a.material_agregados, a.material_norma].filter(Boolean);
   const matLabel = matParts.length ? '  ·  ' + matParts.join(' — ') : '';
   txt.textContent = 'Probeta de Tracción  —  ' + (a.nombrepieza || '?')
@@ -1248,7 +1249,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     const cfg = await r.json();
     if (cfg && cfg.enabled) localStorage.setItem('kiosk_cfg', JSON.stringify(cfg));
   } catch(e) {}
+  // Kg que produce el horno hoy -- index.html es quien lo edita, acá solo se
+  // lee para que _agruparEnCampanas (ritmo de fundición del calendario de
+  // Pendiente de fundir, ver pend_fundir.js) use el mismo tamaño de campaña
+  // que la pestaña de Trabajos, en vez del default.
+  try { _pendFundirSetHornoKg((await api('/api/horno/kg')).kg); } catch(e) {}
+  // Mismo criterio: días de fundición por semana, solo lectura acá (el POST
+  // exige login) -- ver _pendFundirCalConfigHtml en pend_fundir.js.
+  try { _pendFundirSetDiasFundicionSemana((await api('/api/fundicion/dias_semana')).dias); } catch(e) {}
   kioskStart();
+  // Recarga sola cada 6hs -- esta pestaña queda abierta días/semanas sin que
+  // nadie la toque, así que un fix de JS en el servidor (ej. el cálculo del
+  // "ritmo de fundición") no se nota hasta que alguien la recarga a mano.
+  // No abre una pestaña nueva (eso lo decide quien prende la Raspberry al
+  // encenderla, no esta página) -- solo refresca la que ya está en el aire.
+  setTimeout(() => location.reload(), 6 * 60 * 60 * 1000);
 });
 </script>
 </body>

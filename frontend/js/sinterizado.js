@@ -71,11 +71,6 @@ const _SN = { tab: 'lista', lista: [], actual: null, sucio: false, pluma: 'espes
 // ── Utilidades ───────────────────────────────────────────────────────────────
 function _snV(v) { return v == null ? '' : v; }
 function _snNum(v) { return v == null || v === '' ? '—' : Number(v).toLocaleString('es-AR'); }
-function _snFechaHora(iso) {
-  if (!iso) return '';
-  const s = String(iso);
-  return s.slice(8, 10) + '/' + s.slice(5, 7) + ' ' + s.slice(11, 16);
-}
 function _snHoraAhora() {
   const d = new Date();
   return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
@@ -246,7 +241,7 @@ function _snRenderLista() {
       <td style="text-align:right">${_snNum(r.espesor_min)}</td>
       <td>${r.pasos_hechos}/${r.pasos_total}</td>
       <td style="text-align:right">${r.temp_max == null ? '—' : _snNum(r.temp_max) + ' °C'}</td>
-      <td style="color:var(--muted);font-size:12px">${_esc(r.modificado_por_nombre || '')} &middot; ${_esc(_snFechaHora(r.modificado_en))}</td>
+      <td style="color:var(--muted);font-size:12px">${_esc(r.modificado_por_nombre || '')} &middot; ${_esc(fmtFechaHora(r.modificado_en))}</td>
     </tr>`).join('');
   return `
     <div class="row-gap">
@@ -428,15 +423,15 @@ async function _snAutoguardar() {
 function _snEstadoInicialTexto() {
   const a = _SN.actual;
   if (!a || a.estado !== 'en_curso' || !a.modificado_en) return '';
-  return 'Guardado autom&aacute;ticamente ' + _snFechaHora(a.modificado_en).slice(-5);
+  return 'Guardado autom&aacute;ticamente ' + fmtFechaHora(a.modificado_en).slice(-5);
 }
 
 function _snRenderDetalle() {
   const a = _SN.actual, cong = _snCongelada();
   const esAdmin = !!(_AUTH.user && _AUTH.user.is_admin);
-  const meta = 'Creado por <b>' + _esc(a.creado_por_nombre || '') + '</b> el ' + _esc(_snFechaHora(a.creado_en))
-    + ' &middot; &uacute;ltima modificaci&oacute;n de <b>' + _esc(a.modificado_por_nombre || '') + '</b> el ' + _esc(_snFechaHora(a.modificado_en))
-    + (a.finalizado_en ? ' &middot; finalizado por <b>' + _esc(a.finalizado_por_nombre || '') + '</b> el ' + _esc(_snFechaHora(a.finalizado_en)) : '');
+  const meta = 'Creado por <b>' + _esc(a.creado_por_nombre || '') + '</b> el ' + _esc(fmtFechaHora(a.creado_en))
+    + ' &middot; &uacute;ltima modificaci&oacute;n de <b>' + _esc(a.modificado_por_nombre || '') + '</b> el ' + _esc(fmtFechaHora(a.modificado_en))
+    + (a.finalizado_en ? ' &middot; finalizado por <b>' + _esc(a.finalizado_por_nombre || '') + '</b> el ' + _esc(fmtFechaHora(a.finalizado_en)) : '');
   const notaCong = cong
     ? ' &middot; <b style="color:var(--yellow)">planilla finalizada &mdash; ' + (esAdmin ? 'reabrila' : 'solo un administrador puede reabrirla') + ' para editarla</b>'
     : ' &middot; se guarda autom&aacute;ticamente';
@@ -557,7 +552,7 @@ function _snPintarPartes() {
 // ── Pasos del procedimiento ──────────────────────────────────────────────────
 function _snFirmaPasoHtml(h) {
   return !h ? '' : h.pendiente ? 'se firma al guardar'
-    : 'Hecho por <b>' + _esc(h.por_nombre || '') + '</b> &middot; ' + _esc(_snFechaHora(h.en));
+    : 'Hecho por <b>' + _esc(h.por_nombre || '') + '</b> &middot; ' + _esc(fmtFechaHora(h.en));
 }
 // `editable`: en la planilla se tildan y traen sus campos; en la pestaña
 // Procedimiento son de lectura.

@@ -16,13 +16,16 @@ import urllib.request
 from contextlib import asynccontextmanager
 from datetime import date as date_cls, datetime, timedelta
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterable, List, Optional, Sequence
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+
+from asset_version import inject_asset_versions
+import access_directo
 
 ROOT       = Path(__file__).parent
 DB_PATH    = ROOT / "data" / "gnc.db"
@@ -57,9 +60,33 @@ FOTOS_SINTER.mkdir(parents=True, exist_ok=True)
 PROC_IMG_DIR = ROOT / "data" / "procedimientos_imagenes"
 PROC_IMG_DIR.mkdir(parents=True, exist_ok=True)
 
+# Foto subida desde la app (celular o PC) para un Modelo -- un slot fijo por
+# modelo, igual que FOTOS_SINTER. Separada de FOTOS_MODELOS_PATHS (que es de
+# solo lectura, apunta al share de red con las fotos viejas de Access): esta
+# vive en el disco local de la app, la sube cualquier usuario logueado, y es
+# la que se muestra al lado de la de Access (o en su lugar si esa no existe
+# o el share no está disponible, ver _modeloFotoSection en el frontend).
+FOTOS_MODELOS_SUBIDAS = ROOT / "data" / "fotos_modelos_subidas"
+FOTOS_MODELOS_SUBIDAS.mkdir(parents=True, exist_ok=True)
+
+# Foto de la pieza ya terminada (una por pieza) -- mismo criterio que
+# FOTOS_MODELOS_SUBIDAS, pero esto no tiene ningún equivalente en Access: es
+# enteramente nuevo, pedido para completar la ficha con cómo queda la pieza
+# una vez colada, al lado del modelo que la produce.
+FOTOS_PIEZAS = ROOT / "data" / "fotos_piezas"
+FOTOS_PIEZAS.mkdir(parents=True, exist_ok=True)
+
 
 def _sinter_foto_path(sid: int, mm: int) -> Path:
     return FOTOS_SINTER / str(sid) / f"{mm}.jpg"
+
+
+def _modelo_foto_subida_path(codigo: int) -> Path:
+    return FOTOS_MODELOS_SUBIDAS / f"{codigo}.jpg"
+
+
+def _pieza_foto_path(pieza_id: int) -> Path:
+    return FOTOS_PIEZAS / f"{pieza_id}.jpg"
 
 _fotos_ok: Optional[bool] = None
 _fotos_ok_ts: float = 0.0
@@ -170,6 +197,46 @@ def _should_auto_sync() -> bool:
         return True
 
 
+def _sync_pausado() -> bool:
+    """True mientras el sync (scheduler + auto-sync de arranque + los 2
+    endpoints manuales) está pausado -- ver seed de 'sync_pausado' en
+    _seed_lookups. Ausente = no pausado (comportamiento normal), igual que
+    auto_update_enabled."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute(
+            "SELECT value FROM _launcher_config WHERE key = 'sync_pausado'"
+        ).fetchone()
+        conn.close()
+        return bool(row and row[0] == "1")
+    except Exception:
+        return False
+
+
+def _reservar_sync() -> bool:
+    """Marca sync_state["status"] como "syncing" de forma atómica -- False si
+    ya había uno en curso, True si acaba de reservarlo. Todo disparador de
+    sync (scheduler, los 3 endpoints POST, el auto-sync de arranque) tiene
+    que llamar ESTO -- nunca solo leer sync_state["status"] -- antes de
+    programar la corrida (con asyncio.create_task o, en el scheduler, antes
+    del await directo). Entre un simple chequeo y que la tarea creada
+    arranque a correr su propio cuerpo (recién ahí pondría "syncing") puede
+    colarse OTRO disparador que vea el mismo status viejo y lance un segundo
+    sync en paralelo contra la misma base -- esto pasó de verdad en
+    producción: dos sync completos pisándose dejaron cada fila de Pedidos,
+    Remitos y PreciosHistóricos duplicada (mismo DROP+CREATE+INSERT corriendo
+    dos veces a la vez, cada uno insertando lo suyo en la tabla que el otro
+    recién recreó). Sin ningún `await` entre el chequeo y el set, esto es
+    atómico en un event loop de un solo hilo -- la llamada que lo reserva
+    pasa a ser la única dueña de la corrida; run_sync/run_sync_group ya no
+    chequean el status por su cuenta, confían en que si los llamaron es
+    porque ya se reservó."""
+    if sync_state["status"] == "syncing":
+        return False
+    sync_state["status"] = "syncing"
+    return True
+
+
 # ── Sync ───────────────────────────────────────────────────────────────────────
 
 async def run_sync(full_refresh: bool = False):
@@ -211,17 +278,52 @@ async def run_sync(full_refresh: bool = False):
     # de 1) -- con él, subprocess.run mata el PowerShell colgado y el sync
     # de esa vuelta queda en error, listo para reintentar en el próximo ciclo.
     def _run_ps():
+        import re
+        import threading
+
         try:
-            return subprocess.run(
+            proc = subprocess.Popen(
                 [PS32, "-NonInteractive", "-ExecutionPolicy", "Bypass",
                  "-File", str(PS_SCRIPT),
                  "-OutputDir", str(EXPORTS),
                  "-DbPath", r"M:\bases\2011\datos\datosunificado2010.accdb"],
-                capture_output=False,
-                timeout=900,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", bufsize=1,
             )
-        except subprocess.TimeoutExpired:
-            return None
+        except Exception as e:
+            # Cualquier otro error al lanzar el subproceso (ej. un OSError si
+            # el corte de red hacia \\Laboratorio pasa justo al arrancar) --
+            # sin este catch-all, la excepción se escapaba hasta el scheduler
+            # automático y lo mataba para siempre (ver el try/except
+            # alrededor de run_sync() en _full_sync_scheduler).
+            return e
+
+        # Mismo timeout duro de siempre (ver comentario de arriba), ahora
+        # como Timer en vez de subprocess.run(timeout=...) porque hace falta
+        # leer el stdout linea a linea para el contador de progreso -- kill()
+        # cierra el pipe y desbloquea el for de abajo si quedó esperando un
+        # paquete que nunca llega.
+        colgado = {"v": False}
+        def _matar_por_cuelgue():
+            colgado["v"] = True
+            proc.kill()
+        timer = threading.Timer(900, _matar_por_cuelgue)
+        timer.start()
+        try:
+            for linea in proc.stdout:
+                sys.stdout.write(linea)
+                sys.stdout.flush()
+                m = re.match(r"\[sync_access\]\s*\[(\d+)/(\d+)\]\s*(.+)", linea)
+                if m:
+                    done, total, nombre = int(m.group(1)), int(m.group(2)), m.group(3).strip()
+                    sync_state["progress"] = {
+                        "done": done, "total": total,
+                        "phase": f"Exportando desde Access ({mode_label}): {nombre}",
+                    }
+            proc.wait()
+        finally:
+            timer.cancel()
+        return None if colgado["v"] else proc
 
     result = await loop.run_in_executor(None, _run_ps)
     if result is None:
@@ -229,6 +331,12 @@ async def run_sync(full_refresh: bool = False):
         sync_state["error"]    = "PowerShell sync colgado (sin avance 15 min) -- abortado, reintenta en el próximo ciclo"
         sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
         log.error("PowerShell sync: sin avance en 15 min, abortado (posible corte de red hacia \\\\Laboratorio).")
+        return
+    if isinstance(result, Exception):
+        sync_state["status"]   = "error"
+        sync_state["error"]    = f"PowerShell sync: error inesperado al lanzar el proceso -- {result}"
+        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
+        log.error("PowerShell sync: excepción inesperada al lanzar el subproceso: %s", result)
         return
     if result.returncode != 0:
         sync_state["status"]   = "error"
@@ -279,10 +387,11 @@ async def run_sync_group(group_name: str):
     if not group_tables:
         log.warning("run_sync_group: grupo desconocido '%s'", group_name)
         return
-    if sync_state["status"] == "syncing":
-        log.debug("run_sync_group: sync en progreso, saltando grupo '%s'", group_name)
-        return
-
+    # El chequeo de "¿ya hay un sync en curso?" lo hace el caller con
+    # _reservar_sync() ANTES de programar esta corrida (ver ese docstring) --
+    # acá ya no hace falta (y chequearlo de nuevo sería incorrecto: como el
+    # caller ya puso "syncing" para reservar el lugar, este chequeo siempre
+    # daría true y la función se iría sin hacer nada).
     sync_state["status"]   = "syncing"
     sync_state["error"]    = None
     sync_state["progress"] = {"done": 0, "total": 0, "phase": f"Exportando grupo '{group_name}'..."}
@@ -386,21 +495,58 @@ async def _full_sync_scheduler():
     franja todavía no corrió hoy -- mismo estilo de loop simple que el
     scheduler anterior, sin depender de una librería de cron (sobrevive un
     restart a mitad de franja: si el proceso arranca después de que empezó
-    una hora del horario y esa franja no corrió, corre apenas lo nota)."""
-    log.info("Scheduler de sync completo iniciado (%s, cada 2hs).",
+    una hora del horario y esa franja no corrió, corre apenas lo nota).
+
+    Si una corrida (de franja o de reintento) termina en error -- típicamente
+    un corte de red hacia \\Laboratorio -- se reprograma un reintento a 1h de
+    esa falla, en vez de esperar a la próxima franja de 2hs (confirmado con
+    el usuario: se vio en producción un corte que tumbó los 4 syncs del día
+    seguidos, sin que nada lo reintentara hasta el día siguiente). El
+    reintento se repite cada 1h mientras siga fallando, y se cancela solo
+    cuando una corrida -- de franja o de reintento -- sale bien."""
+    log.info("Scheduler de sync completo iniciado (%s, cada 2hs; reintento a 1h si falla).",
               ", ".join(f"{h}:00" for h in _SYNC_COMPLETO_HORAS))
     ultima_franja_corrida: tuple[date_cls, int] | None = None
+    proximo_reintento: datetime | None = None
     while True:
         await asyncio.sleep(60)
+        if _sync_pausado():
+            continue  # no marca franja/reintento -- al reactivar, retoma normal
         ahora = datetime.now()
         franja = (ahora.date(), ahora.hour)
-        if ahora.hour in _SYNC_COMPLETO_HORAS and franja != ultima_franja_corrida:
-            ultima_franja_corrida = franja
-            if sync_state["status"] == "syncing":
-                log.info("Full sync (%d:00): omitido, ya hay un sync en curso.", ahora.hour)
+        es_franja = ahora.hour in _SYNC_COMPLETO_HORAS and franja != ultima_franja_corrida
+        es_reintento = not es_franja and proximo_reintento is not None and ahora >= proximo_reintento
+        if es_franja or es_reintento:
+            if es_franja:
+                ultima_franja_corrida = franja
+            if not _reservar_sync():
+                log.info("Full sync: omitido, ya hay un sync en curso.")
                 continue
-            log.info("Full sync (%d:00): iniciando.", ahora.hour)
-            await run_sync(full_refresh=True)
+            motivo = f"{ahora.hour}:00" if es_franja else "reintento tras falla"
+            log.info("Full sync (%s): iniciando.", motivo)
+            try:
+                await run_sync(full_refresh=True)
+                if sync_state["status"] == "error":
+                    proximo_reintento = ahora + timedelta(hours=1)
+                    log.warning("Full sync (%s): fallo, reintenta a las %s.",
+                                motivo, proximo_reintento.strftime("%H:%M"))
+                else:
+                    proximo_reintento = None
+            except Exception as e:
+                # run_sync ya atrapa sus fallos esperados (timeout de PS1,
+                # returncode != 0, excepcion de importacion) y deja sync_state
+                # en "error" sin propagar nada -- si de todos modos algo se
+                # escapa hasta aca (p. ej. una excepcion que no sea
+                # TimeoutExpired al lanzar el subproceso), este bloque es lo
+                # unico que evita que ESTE while True muera para siempre: sin
+                # el, un solo corte de red mata el scheduler automatico por el
+                # resto de la vida del proceso (visto en producción: días
+                # sin ningún sync automático, solo manuales).
+                log.error("Full sync (%s): excepción no manejada: %s", motivo, e)
+                sync_state["status"]   = "error"
+                sync_state["error"]    = f"Sync automático falló con excepción inesperada: {e}"
+                sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
+                proximo_reintento = ahora + timedelta(hours=1)
 
 
 # ── DB helper ─────────────────────────────────────────────────────────────────
@@ -416,6 +562,60 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 
+def _access_first(sql: str, params: Sequence = ()) -> dict | None:
+    rows = access_directo.ejecutar(sql, list(params))
+    return rows[0] if rows else None
+
+
+def _consultar_ids_access(sql: str, ids: Iterable[int]) -> list[dict]:
+    ids = sorted(set(ids))
+    result = []
+    for i in range(0, len(ids), 200):
+        lote = ids[i:i + 200]
+        result.extend(access_directo.ejecutar(sql.format(ids=",".join("?" * len(lote))), lote))
+    return result
+
+
+def _cargar_responsables_access(conn: sqlite3.Connection) -> None:
+    """Habilita los JOIN con asignaciones locales usando responsables de esta consulta."""
+    if conn.execute("SELECT 1 FROM temp.sqlite_schema WHERE name='_v_responsables'").fetchone():
+        return
+    rows = access_directo.ejecutar("""
+        SELECT códigoresponsable AS codigoresponsable,
+               apellidoynombreresponsable AS apellidoynombre,
+               nombre, apellido, códsector AS codsector, cargo, comentarios
+        FROM Responsables
+    """)
+    columnas = ("codigoresponsable", "apellidoynombre", "nombre", "apellido", "codsector", "cargo", "comentarios")
+    conn.execute("SAVEPOINT responsables_access")
+    try:
+        conn.execute("""CREATE TEMP TABLE _responsables_access (
+            codigoresponsable INTEGER PRIMARY KEY, apellidoynombre TEXT,
+            nombre TEXT, apellido TEXT, codsector INTEGER, cargo TEXT, comentarios TEXT
+        )""")
+        conn.executemany(
+            "INSERT INTO temp._responsables_access VALUES (?,?,?,?,?,?,?)",
+            (tuple(r[c] for c in columnas) for r in rows),
+        )
+        conn.execute(f"""CREATE TEMP VIEW _v_responsables AS
+            SELECT {', '.join(columnas)} FROM temp._responsables_access
+            UNION ALL
+            SELECT {', '.join(columnas)} FROM main._responsables_extra
+        """)
+    except Exception:
+        conn.execute("ROLLBACK TO responsables_access")
+        raise
+    finally:
+        conn.execute("RELEASE responsables_access")
+
+
+def _responsable_existe(conn: sqlite3.Connection, operario_id: int) -> bool:
+    _cargar_responsables_access(conn)
+    return conn.execute(
+        "SELECT 1 FROM temp._v_responsables WHERE codigoresponsable=?", (operario_id,)
+    ).fetchone() is not None
+
+
 # Columnas FK/relación a excluir del raw display por tabla
 _FK_COLS: dict[str, set] = {
     "Clientes":       {"códigoproveedor"},
@@ -427,12 +627,15 @@ _FK_COLS: dict[str, set] = {
     "NombreDePiezas": {"códcliente", "códdeagregados", "códmaterial", "códespesor"},
 }
 
-def _raw(conn, table: str, pk_col: str, pk_val) -> dict:
-    """Devuelve SELECT * excluyendo columnas FK de la tabla indicada."""
-    row = conn.execute(f'SELECT * FROM "{table}" WHERE "{pk_col}" = ?', (pk_val,)).fetchone()
-    if not row:
+def _raw(table: str, pk_col: str, pk_val) -> dict:
+    """Devuelve SELECT * excluyendo columnas FK de la tabla indicada. Access
+    directo (Fase 1) -- las 6 tablas que usa esto (Clientes, NombreDePiezas,
+    Pedidos, Remitos, Modelos, Fundiciones) son todas de Access; convertida
+    aquí de una vez cubre los 6 call sites."""
+    rows = access_directo.ejecutar(f"SELECT * FROM [{table}] WHERE [{pk_col}] = ?", [pk_val])
+    if not rows:
         return {}
-    d = dict(row)
+    d = dict(rows[0])
     for col in _FK_COLS.get(table, set()):
         d.pop(col, None)
     return d
@@ -463,12 +666,12 @@ _ALL_SECCIONES = [
     "dashboard", "clientes", "analisis", "trabajos", "pedidos", "remitos",
     "piezas", "stock", "modelos", "fundiciones", "personal", "documentos",
     "presentacion", "proveedores", "sinterizado", "admin",
-    # Pestaña PRINCIPAL que lista TODOS los procedimientos visibles para la
-    # persona (de cualquier módulo, filtrados por su propio 'seccion_ver' --
-    # ver GET /api/procedimientos). Es una página real como las de arriba
-    # (necesita su propio permiso para aparecer en el menú), distinta de
-    # 'procedimientos_editar' de más abajo (esa es para EDITAR, transversal).
-    "procedimientos",
+    # "documentos" (arriba) es ahora la pestaña fusionada: biblioteca de
+    # procedimientos propios + RAC/RAP/RMC/IRC de Access + devoluciones
+    # externas (antes 3 secciones separadas: 'procedimientos', 'documentos'
+    # y 'devoluciones' -- fusión pedida explícitamente por el usuario, ver
+    # _migrate_documentos_merge.py). 'procedimientos' y 'devoluciones' ya NO
+    # son secciones válidas -- no reusar esos strings para nada nuevo.
     # "precios" no es una pagina -- es un permiso transversal que habilita ver
     # montos en $ (modo pesos de Pendiente de fundir/Tendencia, distribucion
     # de precio/kg, export a Excel) dentro de paginas que la persona ya puede
@@ -490,6 +693,13 @@ _ALL_SECCIONES = [
     # pestaña Procedimiento como siempre. Este permiso es para quien arma o
     # corrige el contenido, sea de la sección que sea.
     "procedimientos_editar",
+    # Mismo criterio: permiso transversal para activar/desactivar que una
+    # pieza (o todas las de un cliente) pida probeta de tracción. Antes esos
+    # dos endpoints no pedían ni siquiera estar logueado -- pedido explícito
+    # del usuario para que tengan su propia autorización, separada de poder
+    # ver la ficha de la pieza o del cliente (eso sigue siendo 'piezas'/
+    # 'clientes', como siempre).
+    "probeta_editar",
 ]
 
 
@@ -525,6 +735,28 @@ def _get_auth_user(authorization: Optional[str] = Header(None)) -> dict:
 def _require_admin(user: dict = Depends(_get_auth_user)) -> dict:
     if not user["is_admin"]:
         raise HTTPException(403, "Se requiere rol administrador")
+    return user
+
+
+def _require_probeta_editar(user: dict = Depends(_get_auth_user)) -> dict:
+    """Login + permiso 'probeta_editar' (el admin pasa siempre). Mismo
+    criterio que 'sinterizado_curva'/'procedimientos_editar' (ver más abajo
+    en _ALL_SECCIONES): autorización propia y transversal, separada de poder
+    ver la ficha de la pieza o del cliente donde vive el botón. Definida acá
+    arriba (y no junto a las otras dos) porque los endpoints que la usan
+    están antes en el archivo -- un default de Depends() se resuelve al
+    definirse la función, no al llamarla."""
+    if user["is_admin"]:
+        return user
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        ok = conn.execute(
+            "SELECT 1 FROM _permisos WHERE legajo=? AND seccion='probeta_editar'", (user["legajo"],)
+        ).fetchone()
+    finally:
+        conn.close()
+    if not ok:
+        raise HTTPException(403, "No tenés permiso para activar/desactivar probeta de tracción")
     return user
 
 
@@ -657,6 +889,16 @@ def _seed_lookups():
     conn.execute(
         "INSERT OR IGNORE INTO _launcher_config (key, value) VALUES ('auto_update_enabled', '1')"
     )
+    # Pausa temporal de TODO el sync (scheduler, auto-sync de arranque y los
+    # 3 endpoints manuales) mientras se prueba el módulo de lectura directa
+    # a Access (access_directo.py) -- pedido explícito del usuario, para que
+    # el sync no compita por la conexión mientras se mide el modo directo.
+    # INSERT OR IGNORE: esto solo pausa la PRIMERA vez que corre esta
+    # migración (hoy); un admin que la reactive después desde el panel no
+    # se la vuelve a pisar en el próximo restart.
+    conn.execute(
+        "INSERT OR IGNORE INTO _launcher_config (key, value) VALUES ('sync_pausado', '1')"
+    )
     conn.execute("""
         CREATE TABLE IF NOT EXISTS _usuarios (
             legajo        INTEGER PRIMARY KEY,
@@ -783,7 +1025,7 @@ def _seed_lookups():
     # (piezas chicas, aprovechan el molde juntas). grupo_id enlaza la carga a
     # _moldeo_grupo/_moldeo_grupo_ot (mas abajo); cantidad_piezas es la unidad
     # para ESTAS filas en vez de cantidad_cajas (que queda en 0) -- ver
-    # _MOLDEO_KG_CTE, que multiplica por una u otra segun corresponda, y
+    # _cargar_datos_productividad, que multiplica por una u otra segun corresponda, y
     # _moldeo_validar_body, que exige cantidad_piezas > 0 solo cuando hay
     # grupo_id. NULL en cargas normales, no cambia nada de lo que ya habia.
     if "grupo_id" not in _cols_moldeo:
@@ -803,7 +1045,7 @@ def _seed_lookups():
     # en _produccion_moldeo, arriba). _moldeo_grupo_ot.trabajo_id guarda la OT
     # ACTUAL de cada miembro (no la original): si esa OT se reemplaza
     # (Trabajos.origen/reemplazogenerado), se actualiza in place la primera
-    # vez que se lee el grupo -- ver _moldeo_grupo_resolver_ot_actual, mismo
+    # vez que se lee el grupo -- ver _moldeo_grupo_ot_actual, mismo
     # criterio "materializar al leer" que _moldeo_heredar_responsables_si_corresponde
     # usa para responsables heredados por cadena de origen.
     conn.execute("""
@@ -843,6 +1085,23 @@ def _seed_lookups():
     # _trabajo_operario_asignado (arriba) queda sin usar desde el frontend
     # pero no se borra -- no vale la pena el riesgo de tocar una tabla en
     # produccion por una que ya no se escribe.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _responsables_extra (
+            codigoresponsable   INTEGER PRIMARY KEY,
+            apellidoynombre     TEXT NOT NULL DEFAULT '',
+            nombre              TEXT NOT NULL DEFAULT '',
+            apellido            TEXT NOT NULL DEFAULT '',
+            codsector           INTEGER NOT NULL DEFAULT 0,
+            cargo               TEXT NOT NULL DEFAULT '',
+            comentarios         TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    # INSERT OR IGNORE: si ya existe no sobreescribe
+    conn.execute("""
+        INSERT OR IGNORE INTO _responsables_extra
+            (codigoresponsable, apellidoynombre, nombre, apellido, codsector)
+        VALUES (9001, 'Giordano Agustin', 'Agustin', 'Giordano', 1)
+    """)
     _existia_resp_moldeo = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_trabajo_responsable_moldeo'"
     ).fetchone()
@@ -856,7 +1115,7 @@ def _seed_lookups():
     """)
     if not _existia_resp_moldeo:
         # Migracion unica: se materializa el responsable "efectivo" (directo o
-        # heredado por la cadena de origen, ver _moldeo_asignacion_heredada)
+        # heredado por la cadena de origen, ver _moldeo_heredar_por_origen)
         # de cada OT activa como su primer responsable de moldeo, para no
         # perder de un dia para el otro lo que ya estaba asignado. De aca en
         # mas la herencia por cadena de origen la maneja
@@ -864,7 +1123,7 @@ def _seed_lookups():
         # en cada lectura -- una OT reemplazo nueva la recibe sola la primera
         # vez que se abre Cargar moldeo despues de que Access la genere, no
         # hace falta otra migracion para las que vengan.
-        # _moldeo_asignacion_heredada espera filas estilo Row (accede por
+        # _moldeo_heredar_por_origen espera filas estilo Row (accede por
         # nombre de columna) -- esta conexion es la de sqlite3.connect() de
         # mas arriba, sin row_factory, asi que se le pone uno solo durante
         # esta migracion y se restaura, para no romper el resto de la
@@ -872,15 +1131,15 @@ def _seed_lookups():
         _row_factory_previo = conn.row_factory
         conn.row_factory = sqlite3.Row
         _ahora_migracion = datetime.now().isoformat()
-        for t in conn.execute(
+        for t in access_directo.ejecutar(
             "SELECT iditemtrabajo, origen FROM Trabajos WHERE estadotrabajo IN ('P','I')"
-        ).fetchall():
+        ):
             directo = conn.execute(
                 "SELECT operario_id FROM _trabajo_operario_asignado WHERE trabajo_id=?", (t["iditemtrabajo"],)
             ).fetchone()
             operario_id = directo["operario_id"] if directo else None
             if operario_id is None and t["origen"]:
-                heredado = _moldeo_asignacion_heredada(conn, t["origen"])
+                heredado = _moldeo_asignacion_heredada_batch_access(conn, {t["iditemtrabajo"]: t["origen"]}).get(t["iditemtrabajo"])
                 if heredado:
                     operario_id = heredado["operario_id"]
             if operario_id is not None:
@@ -918,15 +1177,17 @@ def _seed_lookups():
         _row_factory_previo = conn.row_factory
         conn.row_factory = sqlite3.Row
         _ahora_migracion_noyos = datetime.now().isoformat()
-        for t in conn.execute(
+        for t in access_directo.ejecutar(
             "SELECT iditemtrabajo, origen FROM Trabajos WHERE estadotrabajo IN ('P','I')"
-        ).fetchall():
+        ):
             directo = conn.execute(
                 "SELECT operario_id FROM _trabajo_responsable_noyos WHERE trabajo_id=?", (t["iditemtrabajo"],)
             ).fetchone()
             operario_id = directo["operario_id"] if directo else None
             if operario_id is None and t["origen"]:
-                heredado = _moldeo_asignacion_heredada(conn, t["origen"], tabla="_trabajo_responsable_noyos")
+                heredado = _moldeo_asignacion_heredada_batch_access(
+                    conn, {t["iditemtrabajo"]: t["origen"]}, tabla="_trabajo_responsable_noyos",
+                ).get(t["iditemtrabajo"])
                 if heredado:
                     operario_id = heredado["operario_id"]
             if operario_id is not None:
@@ -967,37 +1228,35 @@ def _seed_lookups():
     _cols_oculto = [r[1] for r in conn.execute("PRAGMA table_info(_trabajo_oculto)").fetchall()]
     if "estado_al_ocultar" not in _cols_oculto:
         conn.execute("ALTER TABLE _trabajo_oculto ADD COLUMN estado_al_ocultar TEXT")
+    # Mismo criterio que _trabajo_oculto, generalizado a cualquier dato
+    # "subido por un usuario" (fotos de Modelo/Pieza, peso real de Pieza):
+    # "Eliminar" de alguien sin permiso de administrador no borra el dato --
+    # lo oculta y deja registro de quién y cuándo, así un error de un
+    # operario se puede restaurar (pedido explícito: solo un admin borra de
+    # verdad). tipo+clave identifican el dato ('modelo'+código, 'pieza'+
+    # pieza_id, 'pieza_peso'+pieza_id); UNIQUE porque solo puede haber un
+    # registro de ocultamiento vigente por dato.
     conn.execute("""
-        CREATE TABLE IF NOT EXISTS _responsables_extra (
-            codigoresponsable   INTEGER PRIMARY KEY,
-            apellidoynombre     TEXT NOT NULL DEFAULT '',
-            nombre              TEXT NOT NULL DEFAULT '',
-            apellido            TEXT NOT NULL DEFAULT '',
-            codsector           INTEGER NOT NULL DEFAULT 0,
-            cargo               TEXT NOT NULL DEFAULT '',
-            comentarios         TEXT NOT NULL DEFAULT ''
+        CREATE TABLE IF NOT EXISTS _dato_oculto (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            tipo              TEXT    NOT NULL,
+            clave             INTEGER NOT NULL,
+            oculta_por_legajo INTEGER,
+            oculta_en         TEXT    NOT NULL,
+            UNIQUE(tipo, clave)
         )
     """)
-    # INSERT OR IGNORE: si ya existe no sobreescribe
+    # Peso real medido de una pieza terminada (distinto de
+    # NombreDePiezas.pesoestablecido, que es el peso teórico que ya traía
+    # Access) -- se carga al subir la foto de pieza terminada si todavía no
+    # tiene valor.
     conn.execute("""
-        INSERT OR IGNORE INTO _responsables_extra
-            (codigoresponsable, apellidoynombre, nombre, apellido, codsector)
-        VALUES (9001, 'Giordano Agustin', 'Agustin', 'Giordano', 1)
-    """)
-    # Vista que unifica Responsables (Access) con _responsables_extra (locales)
-    conn.execute("DROP VIEW IF EXISTS _v_responsables")
-    conn.execute("""
-        CREATE VIEW _v_responsables AS
-            SELECT "códigoresponsable"       AS codigoresponsable,
-                   apellidoynombreresponsable AS apellidoynombre,
-                   nombre, apellido,
-                   "códsector"               AS codsector,
-                   cargo, comentarios
-            FROM Responsables
-            UNION ALL
-            SELECT codigoresponsable, apellidoynombre, nombre, apellido,
-                   codsector, cargo, comentarios
-            FROM _responsables_extra
+        CREATE TABLE IF NOT EXISTS _pieza_peso_real (
+            pieza_id         INTEGER PRIMARY KEY,
+            peso_kg          REAL    NOT NULL,
+            cargado_por_legajo INTEGER,
+            cargado_en       TEXT    NOT NULL
+        )
     """)
     # Admin por defecto si no hay usuarios
     if conn.execute("SELECT COUNT(*) FROM _usuarios").fetchone()[0] == 0:
@@ -1128,6 +1387,33 @@ def _seed_lookups():
             cambiado_por_nombre TEXT,
             fecha               TEXT    NOT NULL,
             cambiado_en         TEXT    NOT NULL
+        )
+    """)
+    # Mismo patrón que _horno_kg (historial append-only, el vigente es el
+    # último) para la capacidad semanal de fundición que usa el "plan
+    # semanal" del calendario de Pendiente de fundir (ver get_dias_fundicion_semana).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _dias_fundicion_semana (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            dias                REAL    NOT NULL,
+            cambiado_por_legajo INTEGER,
+            cambiado_por_nombre TEXT,
+            fecha               TEXT    NOT NULL,
+            cambiado_en         TEXT    NOT NULL
+        )
+    """)
+    # Feriados de Argentina, cacheados desde api.argentinadatos.com (pública,
+    # sin API key -- ver _feriados_asegurar_año). tipo: inamovible/trasladable
+    # (feriado real) o puente (día no laborable "turístico" decretado -- NO es
+    # cualquier día atrapado entre un feriado y un fin de semana, el gobierno
+    # decreta puntualmente cuáles; por eso se toma de la API y no se calcula
+    # con una regla propia).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _feriados_ar (
+            fecha          TEXT PRIMARY KEY,
+            tipo           TEXT NOT NULL,
+            nombre         TEXT,
+            actualizado_en TEXT NOT NULL
         )
     """)
     # Sinterizado de horno de induccion (PG 851.06): una fila por cada vez que se
@@ -1395,9 +1681,14 @@ def _seed_lookups():
         "SELECT id, grupo_id, fecha FROM _produccion_moldeo "
         "WHERE grupo_id IS NOT NULL AND conjunto_datos IS NULL"
     ).fetchall():
+        try:
+            conjunto = _moldeo_conjunto_snapshot(conn, _r["grupo_id"], _r["fecha"], reconstruido=True)
+        except access_directo.AccessNoDisponible as exc:
+            log.warning("Reconstrucción pendiente de cargas de moldeo: %s", exc)
+            break
         conn.execute(
             "UPDATE _produccion_moldeo SET conjunto_datos=? WHERE id=?",
-            (json.dumps(_moldeo_conjunto_snapshot(conn, _r["grupo_id"], _r["fecha"], reconstruido=True), ensure_ascii=False), _r["id"])
+            (json.dumps(conjunto, ensure_ascii=False), _r["id"]),
         )
     conn.row_factory = _rf_previo
     conn.commit()
@@ -1405,35 +1696,6 @@ def _seed_lookups():
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
-
-def _run_warmup() -> None:
-    """Pre-load gnc.db pages into the OS page cache so the first user request is fast."""
-    if not DB_PATH.exists():
-        return
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        # Warm Remitos + ItemDetalle + PesosDePiezas + NombreDePiezas (entregas_pieza)
-        conn.execute(
-            'SELECT COUNT(*) FROM Remitos r'
-            ' JOIN ItemDetalle id ON id.idnroremito = r.idnroremito'
-            ' JOIN PesosDePiezas pp ON pp."códpieza" = id."códpieza"'
-            ' JOIN NombreDePiezas np ON np.id = pp."nombredepiezasid_"'
-            ' WHERE r.idnroremito > 10000 AND r.idnroremito < 90000'
-        ).fetchone()
-        # Warm Trabajos + FundiciónPorFecha + PesosDePiezas + NombreDePiezas (semanal)
-        conn.execute(
-            'SELECT COUNT(*) FROM Trabajos t'
-            ' JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"'
-            ' LEFT JOIN PesosDePiezas pp ON pp."códpieza" = t.idpesopieza'
-            ' LEFT JOIN NombreDePiezas np ON np.id = pp."nombredepiezasid_"'
-            ' WHERE fpf.fecha IS NOT NULL'
-        ).fetchone()
-        conn.close()
-        log.info("DB warmup completo")
-    except Exception as e:
-        log.warning("DB warmup error: %s", e)
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -1445,18 +1707,46 @@ async def lifespan(app: FastAPI):
     for group in sync_module.SYNC_GROUPS:
         sync_state["groups"][group] = {"last_sync": None, "tables_ok": 0}
 
-    if _should_auto_sync():
+    if not _sync_pausado() and _should_auto_sync() and _reservar_sync():
         log.info("Auto-sync: iniciando sync completo (primera vez o ≥10 h sin sync)")
         asyncio.create_task(run_sync())
     else:
-        log.info("Auto-sync: omitido (sync reciente detectado)")
+        log.info("Auto-sync: omitido (%s)", "pausado para pruebas" if _sync_pausado() else "sync reciente detectado")
         sync_state["status"] = "ready"
+        # sync_state es en memoria y arranca vacío en cada restart -- sin esto,
+        # reiniciar el servidor poco después de un sync exitoso (como el que
+        # dispara este mismo "omitido") mostraba last_sync=None/tables=[] en
+        # /api/sync/status durante horas, pese a que la base ya estaba al día.
+        try:
+            _log_conn = sqlite3.connect(DB_PATH)
+            _log_conn.row_factory = sqlite3.Row
+            _row = _log_conn.execute(
+                "SELECT ended_at, detail_json FROM _sync_log ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            _log_conn.close()
+            if _row:
+                sync_state["last_sync"] = _row["ended_at"]
+                sync_state["tables"] = [
+                    {"name": t["table"], "safe": t.get("safe", ""), "rows": t["rows"]}
+                    for t in json.loads(_row["detail_json"]) if t["ok"]
+                ]
+                for group in sync_state["groups"]:
+                    sync_state["groups"][group]["last_sync"] = sync_state["last_sync"]
+        except Exception as _e:
+            log.warning("No se pudo hidratar sync_state desde _sync_log: %s", _e)
 
     asyncio.create_task(_full_sync_scheduler())
 
-    import threading
-    threading.Thread(target=_run_warmup, daemon=True).start()
-    yield
+    vigilancia_access = asyncio.create_task(access_directo.vigilar_sidecar())
+    try:
+        yield
+    finally:
+        vigilancia_access.cancel()
+        try:
+            await vigilancia_access
+        except asyncio.CancelledError:
+            pass
+        await asyncio.to_thread(access_directo.detener_sidecar)
 
 
 app = FastAPI(title="piezas.fundicionjoseromero.com", version="0.1.0", lifespan=lifespan)
@@ -1467,6 +1757,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# Access directo: cualquier endpoint convertido llama a access_directo.ejecutar
+# y deja que la excepción se propague -- este handler global es el único
+# lugar que la traduce a HTTP, así cada endpoint no repite el mismo
+# try/except. Sin fallback a SQLite a propósito (pedido explícito del
+# usuario): 503 con el motivo real, nunca datos viejos silenciosos.
+@app.exception_handler(access_directo.AccessNoDisponible)
+async def _handle_access_no_disponible(request: Request, exc: access_directo.AccessNoDisponible):
+    return JSONResponse(status_code=503, content={"detail": f"Access no disponible: {exc}"})
 
 # JS/CSS compartidos entre index.html y kiosk.html (kiosk_server.py monta las
 # mismas carpetas por separado, ya que corre en otro proceso/puerto) -- una
@@ -1483,12 +1783,14 @@ if _css_dir.exists():
 
 @app.get("/api/sync/status")
 def sync_status():
-    return sync_state
+    return {**sync_state, "pausado": _sync_pausado()}
 
 
 @app.post("/api/sync")
 async def trigger_sync():
-    if sync_state["status"] == "syncing":
+    if _sync_pausado():
+        raise HTTPException(409, "Sync pausado (modo prueba de lectura directa) — reactivalo desde Admin")
+    if not _reservar_sync():
         raise HTTPException(409, "Sync ya en progreso")
     asyncio.create_task(run_sync())
     return {"message": "Sync iniciado"}
@@ -1497,10 +1799,32 @@ async def trigger_sync():
 @app.post("/api/sync/full")
 async def trigger_full_sync():
     """Re-descarga TODAS las tablas desde Access ignorando watermarks."""
-    if sync_state["status"] == "syncing":
+    if _sync_pausado():
+        raise HTTPException(409, "Sync pausado (modo prueba de lectura directa) — reactivalo desde Admin")
+    if not _reservar_sync():
         raise HTTPException(409, "Sync ya en progreso")
     asyncio.create_task(run_sync(full_refresh=True))
     return {"message": "Full sync iniciado — todas las tablas se re-descargarán desde Access"}
+
+
+@app.put("/api/sync/pausado")
+async def set_sync_pausado(req: Request, admin: dict = Depends(_require_admin)):
+    """Admin-only: pausa/reactiva TODO el sync (scheduler, auto-sync de
+    arranque, y los 2 endpoints manuales de arriba) -- pedido explícito del
+    usuario para probar el módulo de lectura directa (access_directo.py)
+    sin que el sync compita por la conexión a Access mientras tanto."""
+    body = await req.json()
+    pausado = bool(body.get("pausado"))
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO _launcher_config (key, value) VALUES ('sync_pausado', ?)",
+            ("1" if pausado else "0",),
+        )
+        conn.commit()
+        return {"pausado": pausado}
+    finally:
+        conn.close()
 
 
 @app.post("/api/sync/group/{group_name}")
@@ -1510,7 +1834,7 @@ async def trigger_group_sync(group_name: str):
     if group_name not in sync_module.SYNC_GROUPS:
         raise HTTPException(404, f"Grupo '{group_name}' desconocido. "
                                   f"Grupos válidos: {list(sync_module.SYNC_GROUPS.keys())}")
-    if sync_state["status"] == "syncing":
+    if not _reservar_sync():
         raise HTTPException(409, "Sync ya en progreso")
     asyncio.create_task(run_sync_group(group_name))
     return {"message": f"Sync del grupo '{group_name}' iniciado",
@@ -1591,19 +1915,15 @@ def auth_me(user: dict = Depends(_get_auth_user)):
 
 @app.get("/api/admin/responsables")
 def admin_responsables(admin: dict = Depends(_require_admin)):
-    """Devuelve Responsables activos (excluye desvinculados y entradas de sistema)."""
-    conn = get_db()
-    try:
-        rows = conn.execute(
-            'SELECT "códigoresponsable" AS legajo, "apellidoynombreresponsable" AS nombre '
-            'FROM Responsables '
-            'WHERE "códigoresponsable" > 0 '
-            "AND (comentarios IS NULL OR LOWER(comentarios) != 'desvinculado') "
-            'ORDER BY nombre'
-        ).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    """Devuelve Responsables activos (excluye desvinculados y entradas de sistema).
+    Access directo (Fase 1: puro_access simple) -- LCase() en vez de LOWER()."""
+    return access_directo.ejecutar(
+        "SELECT códigoresponsable AS legajo, apellidoynombreresponsable AS nombre "
+        "FROM Responsables "
+        "WHERE códigoresponsable > 0 "
+        "AND (comentarios IS NULL OR LCase(comentarios) <> 'desvinculado') "
+        "ORDER BY nombre"
+    )
 
 
 @app.get("/api/admin/usuarios")
@@ -1745,6 +2065,48 @@ async def put_launcher_config(request: Request, admin: dict = Depends(_require_a
         return {"auto_update_enabled": enabled}
     finally:
         conn.close()
+
+
+# ── Experimento: lectura directa a Access, sin sync ────────────────────────────
+# Pedido explícito del usuario para "probar qué pasa" con un modo que lee
+# Access en vivo en lugar de la copia sincronizada en SQLite -- ver
+# access_directo.py / access_sidecar.ps1. Es un módulo aparte y acotado (un
+# visor de solo lectura sobre una tabla a la vez): no reemplaza sync.py ni
+# ninguna pantalla real todavía, así que no hace falta volver a nada si el
+# experimento no sirve.
+@app.get("/api/test/access_directo")
+def test_access_directo(tabla: str = "", limit: int = 50, admin: dict = Depends(_require_admin)):
+    t0 = _time.monotonic()
+    if tabla:
+        filas = access_directo.consultar_tabla(tabla, limit)
+        resultado = {"ok": True, "tabla": tabla, "cantidad": len(filas), "filas": filas}
+    else:
+        resultado = access_directo.ping()
+    resultado["ms_total"] = round((_time.monotonic() - t0) * 1000, 1)
+    return resultado
+
+
+@app.get("/api/test/trabajos_directo")
+def test_trabajos_directo(
+    anio: Optional[int] = Query(None),
+    meses: Optional[int] = Query(None),
+    cliente: Optional[str] = Query(None),
+    estado: Optional[str] = Query(None),
+    cursor: Optional[int] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    admin: dict = Depends(_require_admin),
+):
+    """Piloto de la pantalla Trabajos leyendo directo de Access -- paginación
+    por cursor (pasar el 'siguiente_cursor' de la respuesta anterior), no por
+    número de página. No incluye el operario asignado (tabla propia de
+    GNC_API, no de Access); si hace falta se completa aparte contra SQLite."""
+    t0 = _time.monotonic()
+    resultado = access_directo.listar_trabajos(
+        anio=anio, meses=meses, cliente=cliente, estado=estado, cursor=cursor, limit=limit,
+    )
+    resultado["ok"] = True
+    resultado["ms_total"] = round((_time.monotonic() - t0) * 1000, 1)
+    return resultado
 
 
 @app.get("/api/tables")
@@ -1893,23 +2255,20 @@ _DEFECT_NAMES = {
 }
 
 
-def _defect_cols(conn: sqlite3.Connection) -> list[str]:
-    existing = {c["name"] for c in conn.execute('PRAGMA table_info("ItemDevolución")').fetchall()}
-    return [c for c in _DEFECT_NAMES if c in existing]
-
-
-def _sum_defects(conn: sqlite3.Connection, pieza_id: int) -> list[dict]:
-    cols = _defect_cols(conn)
-    if not cols:
-        return []
-    expr = ", ".join(f'COALESCE(SUM(id."{c}"), 0) as "{c}"' for c in cols)
-    row = conn.execute(
-        f'SELECT {expr} FROM "ItemDevolución" id '
-        f'JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza '
-        f'WHERE pp.nombredepiezasid_ = ?',
-        (pieza_id,),
-    ).fetchone()
-    result = [{"tipo": c, "label": _DEFECT_NAMES[c], "total": row[c]} for c in cols if row[c] > 0]
+def _sum_defects_access(condicion: str, params: list) -> list[dict]:
+    expr = ", ".join(f"SUM(id.[{col}]) AS [{col}]" for col in _DEFECT_NAMES)
+    where = f"WHERE {condicion}" if condicion else ""
+    row = _access_first(f"""
+        SELECT {expr}
+        FROM ((ItemDevolución id
+            INNER JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza)
+            INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id)
+        {where}
+    """, params) or {}
+    result = [
+        {"tipo": col, "label": label, "total": row[col]}
+        for col, label in _DEFECT_NAMES.items() if (row.get(col) or 0) > 0
+    ]
     result.sort(key=lambda x: x["total"], reverse=True)
     return result
 
@@ -1936,7 +2295,19 @@ _PROXIMOS_SELECT = """
     JOIN Clientes c ON p.códigocliente = c.códigocliente
     JOIN NombreDePiezas np ON idp.idpieza = np.id
     LEFT JOIN (
-        SELECT iditempedido, MAX(iditemtrabajo) AS ot_id
+        -- Prioriza la OT viva más nueva (ver reemplazogenerado) y solo cae al
+        -- MAX absoluto si TODAS las OT del item están Anuladas -- si no, un
+        -- reemplazo chico (ej. las 5 piezas que faltaban de un lote de 40)
+        -- que termina anulado tapa a la OT anterior, que sigue viva con
+        -- producción real pendiente de entregar (caso real: item con 35
+        -- piezas aprobadas sin entregar en la OT madre, mostrado como
+        -- "Anulado c/Imp" porque el ÚNICO dato que se miraba era el reemplazo
+        -- de 5 piezas que se canceló).
+        SELECT iditempedido,
+               COALESCE(
+                   MAX(CASE WHEN upper(estadotrabajo) NOT IN ('A','B') THEN iditemtrabajo END),
+                   MAX(iditemtrabajo)
+               ) AS ot_id
         FROM Trabajos
         GROUP BY iditempedido
     ) last_ot ON last_ot.iditempedido = idp.iditempedido
@@ -1954,106 +2325,193 @@ _PROXIMOS_SELECT = """
     LEFT JOIN PesosDePiezas pp ON pp.códpieza = t_last.idpesopieza
     LEFT JOIN piezas_peso pz   ON pz.pieza_id = np.id
     WHERE idp.fechadeentrega IS NOT NULL
-      AND upper(p.estadopedido) NOT IN ('K','D')
-      AND upper(idp.estadoitem) NOT IN ('K','D')
+      -- K/D = Cumplido, A/B = Anulado (con/sin imputación) -- los códigos de
+      -- estado se comparten entre Trabajo/Pedido/Item (ver _EST_LABELS), y un
+      -- pedido o item anulado no es "pendiente" aunque la OT que lo cubría
+      -- haya quedado en otro estado. Antes solo se excluía K/D acá: un
+      -- pedido/item Anulado pasaba el filtro igual y aparecía en
+      -- Vencidos/Próximos como si siguiera pendiente de entregar.
+      AND upper(p.estadopedido) NOT IN ('K','D','A','B')
+      AND upper(idp.estadoitem) NOT IN ('K','D','A','B')
       AND COALESCE(qty.tot_entregada, 0) = 0
 """
 
-def _resolve_ot_estados(rows: list, conn: sqlite3.Connection) -> list:
-    est = _est_map(conn)
+def _resolve_ot_estados(rows: list) -> list:
+    est = _est_map(None)
     result = []
     for r in rows:
         d = dict(r)
         code = d.get("ot_estado") or ""
+        # ot_estado_cod va además de ot_estado (la etiqueta) para que el
+        # frontend pueda pintar el estado con el mismo color que usa en
+        # Trabajos/Cargar moldeo (ver _OT_COLOR_LETRA) -- el código crudo no
+        # alcanza para mostrarlo solo, hace falta la etiqueta igual.
+        d["ot_estado_cod"] = code or None
         d["ot_estado"] = est.get(code, code) if code else None
         result.append(d)
     return result
 
 
-@app.get("/api/dashboard/proximos")
-def dashboard_proximos():
+def _piezas_config_probeta_map(conn: sqlite3.Connection) -> dict:
+    return {r["pieza_id"]: r["pide_probeta_traccion"] for r in conn.execute(
+        "SELECT pieza_id, pide_probeta_traccion FROM _piezas_config"
+    ).fetchall()}
+
+
+# Los indicadores de probeta se incorporan desde _piezas_config después de consultar Access.
+def _proximos_select_access(top: int | None = None) -> str:
+    # El subselect de last_ot prioriza la OT viva más nueva (ver
+    # reemplazogenerado) y solo cae al MAX absoluto si TODAS están Anuladas
+    # -- mismo motivo que en el _PROXIMOS_SELECT de SQLite (comentario ahí).
+    # Sin comentarios "--" dentro del SQL de acá para abajo: el sidecar los
+    # rompe (confirmado -- "Error de sintaxis en la cláusula FROM" en vivo),
+    # probablemente porque algo en la cadena PowerShell->OLEDB no preserva el
+    # salto de línea que los termina y se traga el resto de la consulta.
+    top_sql = f"TOP {top} " if top else ""
+    return f"""
+        SELECT {top_sql}
+            p.idpedido, p.nropedido, p.códigocliente,
+            IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre,
+            np.nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza,
+            np.id AS pieza_id,
+            idp.iditempedido, idp.cantidadpedida, idp.estadoitem,
+            Format(idp.fechadeentrega, 'yyyy-mm-dd') AS fecha_entrega,
+            DateDiff('d', Now(), idp.fechadeentrega) AS dias,
+            last_ot.ot_id,
+            t_last.estadotrabajo AS ot_estado,
+            qty.tot_producida,
+            qty.tot_rechazada,
+            qty.tot_entregada,
+            IIF(pp.pesopieza > 0, pp.pesopieza, pz.peso_promedio) AS peso_kg,
+            t_last.códdeagregados AS codigo_material,
+            IIF(tm.sobrenombrematerial IS NULL, t_last.códdeagregados, tm.sobrenombrematerial) AS material
+        FROM ((((((((ItemDetallePedido idp
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
+            INNER JOIN Clientes c ON p.códigocliente = c.códigocliente)
+            INNER JOIN NombreDePiezas np ON idp.idpieza = np.id)
+            LEFT JOIN (
+                SELECT iditempedido,
+                       IIF(MAX(IIF(UCase(estadotrabajo) NOT IN ('A','B'), iditemtrabajo, NULL)) IS NOT NULL,
+                           MAX(IIF(UCase(estadotrabajo) NOT IN ('A','B'), iditemtrabajo, NULL)),
+                           MAX(iditemtrabajo)) AS ot_id
+                FROM Trabajos GROUP BY iditempedido
+            ) last_ot ON last_ot.iditempedido = idp.iditempedido)
+            LEFT JOIN Trabajos t_last ON t_last.iditemtrabajo = last_ot.ot_id)
+            LEFT JOIN TiposMaterial tm ON tm.códmaterial = CStr(t_last.códdeagregados))
+            LEFT JOIN (
+                SELECT iditempedido,
+                       SUM(cantidadentregada) AS tot_entregada,
+                       SUM(cantidadproducida) AS tot_producida,
+                       SUM(cantidadrechazada) AS tot_rechazada
+                FROM Trabajos GROUP BY iditempedido
+            ) qty ON qty.iditempedido = idp.iditempedido)
+            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t_last.idpesopieza)
+            LEFT JOIN (
+                SELECT nombredepiezasid_ AS pieza_id, AVG(pesopieza) AS peso_promedio
+                FROM PesosDePiezas WHERE pesopieza > 0 GROUP BY nombredepiezasid_
+            ) pz ON pz.pieza_id = np.id
+        WHERE idp.fechadeentrega IS NOT NULL
+          AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
+          AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
+          AND (qty.tot_entregada IS NULL OR qty.tot_entregada = 0)
+    """
+
+
+def _proximos_rows_access(filtro_fecha_sql: str, params: list, top: int | None = None) -> list:
+    rows = access_directo.ejecutar(_proximos_select_access(top) + filtro_fecha_sql, params)
     conn = get_db()
     try:
-        rows = conn.execute(
-            _CTE_PIEZAS_PESO + _PROXIMOS_SELECT +
-            "  AND date(idp.fechadeentrega) BETWEEN date('now') AND date('now', '+30 days')"
-            " ORDER BY idp.fechadeentrega ASC LIMIT 50"
-        ).fetchall()
-        return _resolve_ot_estados(rows, conn)
+        pc = _piezas_config_probeta_map(conn)
     finally:
         conn.close()
+    for r in rows:
+        r["pide_probeta_traccion"] = pc.get(r.get("pieza_id"), 0)
+    return _resolve_ot_estados(rows)
+
+
+@app.get("/api/dashboard/proximos")
+def dashboard_proximos():
+    # Sin TOP: a diferencia de /vencidos (ventana configurable hasta 60
+    # meses, que sí puede acumular un backlog grande), esta ventana siempre
+    # son 30 días -- la acota el propio WHERE, no un tope arbitrario. Un TOP
+    # recortaba en silencio esta tabla Y las bandas de kg por campaña/material
+    # del frontend, que suman sobre estas mismas filas
+    # (_agruparEnCampanas/_agruparPorMaterial).
+    return _proximos_rows_access(
+        "AND idp.fechadeentrega BETWEEN DateValue(Now()) AND DateAdd('d', 30, DateValue(Now())) "
+        "ORDER BY idp.fechadeentrega ASC",
+        [],
+    )
 
 
 @app.get("/api/dashboard/vencidos")
-def dashboard_vencidos(meses: int = 2):
+def dashboard_vencidos(meses: int = 2, sin_limite: bool = False):
     meses = max(1, min(meses, 60))
-    conn = get_db()
-    try:
-        rows = conn.execute(
-            _CTE_PIEZAS_PESO + _PROXIMOS_SELECT +
-            "  AND date(idp.fechadeentrega) BETWEEN date('now', ? || ' months') AND date('now', '-1 days')"
-            " ORDER BY idp.fechadeentrega ASC LIMIT 50",
-            (f"-{meses}",)
-        ).fetchall()
-        return _resolve_ot_estados(rows, conn)
-    finally:
-        conn.close()
+    return _proximos_rows_access(
+        "AND idp.fechadeentrega BETWEEN DateAdd('m', ?, DateValue(Now())) AND DateAdd('d', -1, DateValue(Now())) "
+        "ORDER BY idp.fechadeentrega ASC",
+        [-meses],
+        top=None if sin_limite else 1000,
+    )
 
 
 @app.get("/api/dashboard/entregados")
 def dashboard_entregados(meses: int = 6):
     meses = max(1, min(meses, 60))
-    conn = get_db()
-    try:
-        est = _est_map(conn)
-        rows = conn.execute(_CTE_PIEZAS_PESO + """
-            SELECT
-                p.idpedido, p.nropedido, p.códigocliente,
-                COALESCE(c.nombrefantasía, c.nombrecliente) AS cliente_nombre,
-                np.nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza,
-                idp.iditempedido, idp.cantidadpedida,
-                date(idp.fechadeentrega) AS fecha_entrega,
-                qty.tot_entregada,
-                qty.tot_producida,
-                last_ot.ot_id,
-                t_last.estadotrabajo AS ot_estado,
-                COALESCE(pc.pide_probeta_traccion, 0) AS pide_probeta_traccion,
-                CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END AS peso_kg
-            FROM ItemDetallePedido idp
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
-            JOIN Clientes c ON p.códigocliente = c.códigocliente
-            JOIN NombreDePiezas np ON idp.idpieza = np.id
-            LEFT JOIN (
-                SELECT iditempedido, MAX(iditemtrabajo) AS ot_id
-                FROM Trabajos GROUP BY iditempedido
-            ) last_ot ON last_ot.iditempedido = idp.iditempedido
-            LEFT JOIN Trabajos t_last ON t_last.iditemtrabajo = last_ot.ot_id
+    # last_ot: mismo subselect y mismo motivo que _proximos_select_access
+    # (prioriza la OT viva más nueva, solo cae al MAX absoluto si todas están
+    # Anuladas). Sin comentarios "--" dentro del SQL (ver nota en esa función).
+    rows = access_directo.ejecutar(f"""
+        SELECT TOP 200
+            p.idpedido, p.nropedido, p.códigocliente,
+            IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre,
+            np.nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza,
+            np.id AS pieza_id,
+            idp.iditempedido, idp.cantidadpedida,
+            Format(idp.fechadeentrega, 'yyyy-mm-dd') AS fecha_entrega,
+            qty.tot_entregada,
+            qty.tot_producida,
+            last_ot.ot_id,
+            t_last.estadotrabajo AS ot_estado,
+            IIF(pp.pesopieza > 0, pp.pesopieza, pz.peso_promedio) AS peso_kg
+        FROM (((((((ItemDetallePedido idp
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
+            INNER JOIN Clientes c ON p.códigocliente = c.códigocliente)
+            INNER JOIN NombreDePiezas np ON idp.idpieza = np.id)
             LEFT JOIN (
                 SELECT iditempedido,
-                       COALESCE(SUM(cantidadentregada), 0) AS tot_entregada,
-                       COALESCE(SUM(cantidadproducida),  0) AS tot_producida
+                       IIF(MAX(IIF(UCase(estadotrabajo) NOT IN ('A','B'), iditemtrabajo, NULL)) IS NOT NULL,
+                           MAX(IIF(UCase(estadotrabajo) NOT IN ('A','B'), iditemtrabajo, NULL)),
+                           MAX(iditemtrabajo)) AS ot_id
                 FROM Trabajos GROUP BY iditempedido
-            ) qty ON qty.iditempedido = idp.iditempedido
-            LEFT JOIN _piezas_config pc ON pc.pieza_id = np.id
-            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t_last.idpesopieza
-            LEFT JOIN piezas_peso pz   ON pz.pieza_id = np.id
-            WHERE idp.fechadeentrega IS NOT NULL
-              AND qty.tot_entregada > 0
-              AND date(idp.fechadeentrega) BETWEEN date('now', ? || ' months') AND date('now', '+30 days')
-            ORDER BY
-                CASE WHEN qty.tot_entregada >= idp.cantidadpedida THEN 1 ELSE 0 END ASC,
-                idp.fechadeentrega DESC
-            LIMIT 200
-        """, (f"-{meses}",)).fetchall()
-        result = []
-        for r in rows:
-            d = dict(r)
-            code = d.get("ot_estado") or ""
-            d["ot_estado"] = est.get(code, code) if code else None
-            result.append(d)
-        return result
+            ) last_ot ON last_ot.iditempedido = idp.iditempedido)
+            LEFT JOIN Trabajos t_last ON t_last.iditemtrabajo = last_ot.ot_id)
+            LEFT JOIN (
+                SELECT iditempedido,
+                       SUM(cantidadentregada) AS tot_entregada,
+                       SUM(cantidadproducida) AS tot_producida
+                FROM Trabajos GROUP BY iditempedido
+            ) qty ON qty.iditempedido = idp.iditempedido)
+            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t_last.idpesopieza)
+            LEFT JOIN (
+                SELECT nombredepiezasid_ AS pieza_id, AVG(pesopieza) AS peso_promedio
+                FROM PesosDePiezas WHERE pesopieza > 0 GROUP BY nombredepiezasid_
+            ) pz ON pz.pieza_id = np.id
+        WHERE idp.fechadeentrega IS NOT NULL
+          AND qty.tot_entregada > 0
+          AND idp.fechadeentrega BETWEEN DateAdd('m', ?, DateValue(Now())) AND DateAdd('d', 30, DateValue(Now()))
+        ORDER BY
+            IIF(qty.tot_entregada >= idp.cantidadpedida, 1, 0) ASC,
+            idp.fechadeentrega DESC
+    """, [-meses])
+    conn = get_db()
+    try:
+        pc = _piezas_config_probeta_map(conn)
     finally:
         conn.close()
+    for r in rows:
+        r["pide_probeta_traccion"] = pc.get(r.get("pieza_id"), 0)
+    return _resolve_ot_estados(rows)
 
 
 # PesosDePiezas tiene, por pieza, varias filas (una por variante de moldeo) y
@@ -2063,15 +2521,6 @@ def dashboard_entregados(meses: int = 6):
 # "todavía no pesado" en algunas filas viejas, por eso el filtro > 0 en vez de
 # IS NOT NULL. Todo consumidor resuelve primero por la variante exacta de la OT
 # y recién si esa no existe cae al promedio de las variantes válidas de la pieza.
-_CTE_PIEZAS_PESO = """
-    WITH piezas_peso AS (
-        SELECT nombredepiezasid_ AS pieza_id, AVG(pesopieza) AS peso_promedio
-        FROM PesosDePiezas
-        WHERE pesopieza > 0
-        GROUP BY nombredepiezasid_
-    )
-"""
-
 # Precio por pieza: NombreDePiezas.tipofacturación + su códcliente son la clave de
 # Precios (tarifario vigente, códigocliente+tipofacturación -> precio). El precio NO
 # siempre es "por pieza" -- TiposFacturación.nombrefacturación dice si esa tarifa es
@@ -2112,6 +2561,85 @@ _CTE_PIEZAS_ULTIMA_PRODUCCION = """
 # (ver dashboard_pendiente_fundir) -- su código de cliente es fijo, no una config editable.
 _COD_CLIENTE_BATIPLANE = "BA3"
 
+# O/C (Impreso/Confirmado) se muestran como "programado" -- comparten el mismo
+# criterio de "pre-fundición" que P en todos lados (ver _moldeoTraerRosterOTs,
+# _moldeoColorEstado, _OT_COLOR_LETRA). Compartido por dashboard_pendiente_fundir
+# y dashboard_pendiente_fundir_calendario para que el mismo estado no se agrupe
+# distinto en cada una.
+_ESTADO_A_CAMPO = {"I": "inicial", "P": "programado", "O": "programado", "C": "programado", "F": "fundido"}
+
+
+def _piezas_peso_access() -> str:
+    return """(
+        SELECT NombreDePiezasId_ AS pieza_id, AVG(PesoPieza) AS peso_promedio
+        FROM PesosDePiezas WHERE PesoPieza > 0 GROUP BY NombreDePiezasId_
+    )"""
+
+
+def _piezas_precio_access() -> str:
+    return """(
+        SELECT np2.ID AS pieza_id, pr.PrecioTipoFacturación AS precio,
+               pr.FechaPrecio AS fechaprecio,
+               (tf.NombreFacturación LIKE 'Kg%') AS es_por_kg
+        FROM (NombreDePiezas np2
+            INNER JOIN Precios pr ON pr.CódigoCliente = np2.CódCliente AND pr.TipoFacturación = np2.TipoFacturación)
+            LEFT JOIN TiposFacturación tf ON tf.TipoFacturación = np2.TipoFacturación
+        WHERE pr.PrecioTipoFacturación > 0
+    )"""
+
+
+# Access directo -- equivalente Jet/ACE de _CTE_PIEZAS_ULTIMA_PRODUCCION.
+# CódFundición es TEXT en Access, pero con padding de ceros inconsistente entre
+# Trabajos y FundiciónPorFecha (ej. '1822' vs '001822' para la misma colada) --
+# comparar como texto plano pierde filas en silencio. CLng() en el ON cuelga al
+# sidecar (nested-loop sin índice usable); Format(..., "000000") normaliza al
+# mismo largo sin ese costo (confirmado: ~6s contra las 73k filas de Trabajos).
+def _piezas_ultima_produccion_access() -> str:
+    return """(
+        SELECT idp.idpieza AS pieza_id, Max(fpf.fecha) AS ultima_produccion
+        FROM (Trabajos t
+            INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+            INNER JOIN (SELECT Format(CódFundición, "000000") AS cf, Min(Fecha) AS fecha FROM FundiciónPorFecha GROUP BY Format(CódFundición, "000000")) fpf
+                ON fpf.cf = Format(t.CódFundición, "000000")
+        WHERE fpf.fecha IS NOT NULL
+        GROUP BY idp.idpieza
+    )"""
+
+
+# _trabajo_oculto es propia de GNC_API (no existe en Access, nunca va a existir
+# ahí) -- un consumidor Access directo no puede meterla en el mismo SQL que va
+# al sidecar, así que acá se resuelve aparte en Python: se leen los ids ocultos
+# de SQLite y se pegan como literales en un NOT IN (son ints propios, sin riesgo
+# de inyección, y la lista es chica -- no hace falta un límite de párametros
+# como el resto de access_directo.ejecutar).
+def _ocultos_condicion_access(conn: sqlite3.Connection) -> str:
+    ids = [int(r[0]) for r in conn.execute("SELECT trabajo_id FROM _trabajo_oculto").fetchall()]
+    if not ids:
+        return "1=1"
+    return f"t.iditemtrabajo NOT IN ({','.join(str(i) for i in ids)})"
+
+
+_FILTRO_OT_ENTREGADA_ACCESS = """
+    t.cantidadentregada > 0
+    AND UCase(t.estadotrabajo) NOT IN ('A','B')
+    AND UCase(p.estadopedido) NOT IN ('A','B')
+    AND UCase(idp.estadoitem) NOT IN ('A','B')
+"""
+_FILTRO_OT_ACTIVA_CALENDARIO_ACCESS = """
+    UCase(t.estadotrabajo) IN ('I', 'P', 'O', 'C', 'F')
+    AND UCase(p.estadopedido) NOT IN ('K', 'D', 'A', 'B')
+    AND UCase(idp.estadoitem) NOT IN ('K', 'D', 'A', 'B')
+"""
+_CORTE_OT_VENCIDA_CALENDARIO_ACCESS = """
+    (UCase(t.estadotrabajo) = 'F' OR t.fechaprevista IS NULL
+     OR t.fechaprevista >= DateAdd('m', -1, DateValue(Now())))
+"""
+_CANTIDAD_OT_ACTIVA_CALENDARIO_ACCESS = """
+    IIF(UCase(t.estadotrabajo) IN ('I', 'P', 'O', 'C'),
+        t.cantidad - IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida),
+        IIF(t.cantidadproducida IS NULL, 0, t.cantidadproducida))
+"""
+
 
 @app.get("/api/dashboard/pendiente_fundir")
 def dashboard_pendiente_fundir(meses: int = 6, user: Optional[dict] = Depends(_get_auth_user_optional)):
@@ -2126,42 +2654,7 @@ def dashboard_pendiente_fundir(meses: int = 6, user: Optional[dict] = Depends(_g
     conn = get_db()
     try:
         _trabajo_oculto_purgar_cambiados(conn)
-        # Antigüedad de la OT: fechacargaot es NULL en ~93% de las OTs activas pendientes de
-        # fundir (a diferencia de datos históricas ya cerradas), así que igual que en
-        # analytics_top_defectos/analytics_top_piezas usamos p.fechapedido como respaldo.
-        rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + """
-            , base AS (
-                SELECT
-                    t."códdeagregados" AS codigo,
-                    COALESCE(tm.sobrenombrematerial, t."códdeagregados") AS material,
-                    t.estadotrabajo AS estado,
-                    CASE WHEN upper(p."códigocliente") = ? THEN 1 ELSE 0 END AS es_batiplane,
-                    CASE WHEN upper(t.estadotrabajo) IN ('I', 'P')
-                         THEN (t.cantidad - COALESCE(t.cantidadfundida, 0))
-                         ELSE COALESCE(t.cantidadproducida, 0) END AS pendientes,
-                    np.nombrepieza AS nombrepieza,
-                    COALESCE(np.coefcompl, 1) AS coefcompl,
-                    CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END AS peso_efectivo,
-                    CASE WHEN ppr.es_por_kg
-                         THEN ppr.precio * (CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END)
-                         ELSE ppr.precio END AS precio_efectivo
-                FROM Trabajos t
-                JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-                JOIN Pedidos p             ON p.idpedido = idp.idpedido
-                LEFT JOIN TiposMaterial tm ON tm."códmaterial" = CAST(t."códdeagregados" AS TEXT)
-                LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza
-                LEFT JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza
-                LEFT JOIN piezas_peso pz    ON pz.pieza_id = np.id
-                LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-                WHERE upper(t.estadotrabajo) IN ('I', 'P', 'F')
-                  AND upper(p.estadopedido)  NOT IN ('K','D')
-                  AND upper(idp.estadoitem)  NOT IN ('K','D')
-                  AND t."códdeagregados" NOT IN ('--', '4', 'Ar', 'ar', 'AR')
-                  AND t.iditemtrabajo NOT IN (SELECT trabajo_id FROM _trabajo_oculto)
-                  AND (upper(t.estadotrabajo) = 'F'
-                       OR t.fechaprevista IS NULL
-                       OR date(t.fechaprevista) >= date('now', '-1 month'))
-            )
+        rows = access_directo.ejecutar(f"""
             SELECT
                 codigo,
                 material,
@@ -2169,16 +2662,44 @@ def dashboard_pendiente_fundir(meses: int = 6, user: Optional[dict] = Depends(_g
                 es_batiplane,
                 COUNT(*) AS ots,
                 SUM(pendientes) AS piezas_pendientes,
-                ROUND(SUM(pendientes * peso_efectivo * coefcompl), 2) AS kg_pendientes,
-                SUM(CASE WHEN peso_efectivo IS NULL THEN 1 ELSE 0 END) AS ots_sin_peso,
-                SUM(CASE WHEN peso_efectivo IS NULL THEN pendientes ELSE 0 END) AS piezas_sin_peso,
-                ROUND(SUM(pendientes * precio_efectivo), 2) AS pesos_pendientes,
-                SUM(CASE WHEN precio_efectivo IS NULL THEN 1 ELSE 0 END) AS ots_sin_precio,
-                SUM(CASE WHEN precio_efectivo IS NULL THEN pendientes ELSE 0 END) AS piezas_sin_precio
-            FROM base
-            GROUP BY codigo, estado, es_batiplane
+                Round(SUM(pendientes * peso_efectivo * coefcompl), 2) AS kg_pendientes,
+                SUM(IIF(peso_efectivo IS NULL, 1, 0)) AS ots_sin_peso,
+                SUM(IIF(peso_efectivo IS NULL, pendientes, 0)) AS piezas_sin_peso,
+                Round(SUM(pendientes * precio_efectivo), 2) AS pesos_pendientes,
+                SUM(IIF(precio_efectivo IS NULL, 1, 0)) AS ots_sin_precio,
+                SUM(IIF(precio_efectivo IS NULL, pendientes, 0)) AS piezas_sin_precio
+            FROM (
+                SELECT
+                    t.CódDeAgregados AS codigo,
+                    IIF(tm.SobrenombreMaterial IS NULL, t.CódDeAgregados, tm.SobrenombreMaterial) AS material,
+                    t.estadotrabajo AS estado,
+                    IIF(UCase(p.CódigoCliente) = ?, 1, 0) AS es_batiplane,
+                    IIF(UCase(t.estadotrabajo) IN ('I', 'P', 'O', 'C'),
+                        t.cantidad - IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida),
+                        IIF(t.cantidadproducida IS NULL, 0, t.cantidadproducida)) AS pendientes,
+                    IIF(np.CoefCompl IS NULL, 1, np.CoefCompl) AS coefcompl,
+                    IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio) AS peso_efectivo,
+                    IIF(ppr.es_por_kg, ppr.precio * IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio), ppr.precio) AS precio_efectivo
+                FROM ((((((Trabajos t
+                    INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+                    INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+                    LEFT JOIN TiposMaterial tm ON tm.CódMaterial = CStr(t.CódDeAgregados))
+                    LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+                    LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.idpesopieza)
+                    LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+                    LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+                WHERE UCase(t.estadotrabajo) IN ('I', 'P', 'O', 'C', 'F')
+                  AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
+                  AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
+                  AND t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')
+                  AND {_ocultos_condicion_access(conn)}
+                  AND (UCase(t.estadotrabajo) = 'F'
+                       OR t.fechaprevista IS NULL
+                       OR t.fechaprevista >= DateAdd('m', -1, DateValue(Now())))
+            ) AS base
+            GROUP BY codigo, material, estado, es_batiplane
             ORDER BY codigo
-        """, (_COD_CLIENTE_BATIPLANE,)).fetchall()
+        """, [_COD_CLIENTE_BATIPLANE])
 
         def vacio():
             return {"ots": 0, "piezas_pendientes": 0, "kg_pendientes": 0, "ots_sin_peso": 0, "piezas_sin_peso": 0,
@@ -2191,7 +2712,7 @@ def dashboard_pendiente_fundir(meses: int = 6, user: Optional[dict] = Depends(_g
                 "codigo": d["codigo"], "material": d["material"],
                 "inicial": vacio(), "programado": vacio(), "fundido": vacio(),
             })
-            campo = {"I": "inicial", "P": "programado", "F": "fundido"}[d["estado"]]
+            campo = _ESTADO_A_CAMPO[d["estado"]]
             seg = m[campo]
             seg["ots"] += d["ots"]
             seg["piezas_pendientes"] += d["piezas_pendientes"]
@@ -2222,93 +2743,84 @@ def dashboard_pendiente_fundir(meses: int = 6, user: Optional[dict] = Depends(_g
 
 
 @app.get("/api/dashboard/pendiente_fundir/calendario")
-def dashboard_pendiente_fundir_calendario(meses: int = 6):
+def dashboard_pendiente_fundir_calendario(meses: int = 6, incluir_entregadas: bool = False):
     """Igual base que dashboard_pendiente_fundir (mismo criterio de "pendiente"
     y misma ventana de antigüedad de OT) pero agregado por fecha de entrega
     (fechaprevista) en vez de por material -- para el modo calendario: cuanto
     Programado/Fundido (OTs y kg) vence cada día, sumando todos los materiales.
     Cada campo programado/fundido trae además batiplane, igual que en
-    dashboard_pendiente_fundir."""
+    dashboard_pendiente_fundir. Las entregadas se agrupan por fechaprevista
+    y usan la cantidad efectivamente entregada."""
     meses = max(1, min(meses, 60))
     conn = get_db()
     try:
         _trabajo_oculto_purgar_cambiados(conn)
-        cte_base = _CTE_PIEZAS_PESO + """
-            , base AS (
-                SELECT
-                    t.estadotrabajo AS estado,
-                    date(t.fechaprevista) AS fecha,
-                    CASE WHEN upper(p."códigocliente") = ? THEN 1 ELSE 0 END AS es_batiplane,
-                    CASE WHEN upper(t.estadotrabajo) IN ('I', 'P')
-                         THEN (t.cantidad - COALESCE(t.cantidadfundida, 0))
-                         ELSE COALESCE(t.cantidadproducida, 0) END AS pendientes,
-                    np.nombrepieza AS nombrepieza,
-                    COALESCE(np.coefcompl, 1) AS coefcompl,
-                    CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END AS peso_efectivo
-                FROM Trabajos t
-                JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-                JOIN Pedidos p             ON p.idpedido = idp.idpedido
-                LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza
-                LEFT JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza
-                LEFT JOIN piezas_peso pz    ON pz.pieza_id = np.id
-                WHERE upper(t.estadotrabajo) IN ('I', 'P', 'F')
-                  AND upper(p.estadopedido)  NOT IN ('K','D')
-                  AND upper(idp.estadoitem)  NOT IN ('K','D')
-                  AND t."códdeagregados" NOT IN ('--', '4', 'Ar', 'ar', 'AR')
-                  AND t.iditemtrabajo NOT IN (SELECT trabajo_id FROM _trabajo_oculto)
-                  AND COALESCE(t.fechacargaot, p.fechapedido) >= date('now', ? || ' months')
-                  AND (upper(t.estadotrabajo) = 'F'
-                       OR t.fechaprevista IS NULL
-                       OR date(t.fechaprevista) >= date('now', '-1 month'))
-            )
-        """
-        kg_expr = "ROUND(SUM(pendientes * peso_efectivo * coefcompl), 2)"
-        params = [_COD_CLIENTE_BATIPLANE, f"-{meses}"]
+        ocultos_cond = _ocultos_condicion_access(conn)
 
-        rows = conn.execute(cte_base + f"""
-            SELECT estado, fecha, es_batiplane, COUNT(*) AS ots, SUM(pendientes) AS piezas_pendientes, {kg_expr} AS kg_pendientes
-            FROM base
-            WHERE fecha IS NOT NULL
-            GROUP BY estado, fecha, es_batiplane
-        """, params).fetchall()
-
-        sin_fecha_rows = conn.execute(cte_base + f"""
-            SELECT estado, es_batiplane, COUNT(*) AS ots, SUM(pendientes) AS piezas_pendientes, {kg_expr} AS kg_pendientes
-            FROM base
-            WHERE fecha IS NULL
-            GROUP BY estado, es_batiplane
-        """, params).fetchall()
+        def consultar(estado, cantidad, filtro):
+            return access_directo.ejecutar(f"""
+                SELECT estado, fecha, es_batiplane, COUNT(*) AS ots, SUM(piezas) AS piezas_pendientes,
+                       Round(SUM(piezas * peso_efectivo * coefcompl), 2) AS kg_pendientes,
+                       SUM(IIF(peso_efectivo IS NULL, 1, 0)) AS ots_sin_peso
+                FROM (
+                    SELECT {estado} AS estado,
+                           IIF(t.fechaprevista IS NULL, NULL, Format(t.fechaprevista, 'yyyy-mm-dd')) AS fecha,
+                           IIF(UCase(p.CódigoCliente) = ?, 1, 0) AS es_batiplane,
+                           {cantidad} AS piezas,
+                           IIF(np.CoefCompl IS NULL, 1, np.CoefCompl) AS coefcompl,
+                           IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio) AS peso_efectivo
+                    FROM ((((Trabajos t
+                        INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+                        INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+                        LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+                        LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.idpesopieza)
+                        LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID
+                    WHERE t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')
+                      AND {ocultos_cond}
+                      AND IIF(t.fechacargaot IS NULL, p.fechapedido, t.fechacargaot) >= DateAdd('m', ?, DateValue(Now()))
+                      AND {filtro}
+                ) AS base
+                GROUP BY estado, fecha, es_batiplane
+            """, [_COD_CLIENTE_BATIPLANE, -meses])
 
         def vacio():
-            return {"ots": 0, "piezas_pendientes": 0, "kg_pendientes": 0}
+            return {"ots": 0, "piezas_pendientes": 0, "kg_pendientes": 0, "ots_sin_peso": 0}
 
-        def acumular(destino, d):
-            campo = {"I": "inicial", "P": "programado", "F": "fundido"}[d["estado"]]
-            seg = destino[campo]
-            seg["ots"] += d["ots"]
-            seg["piezas_pendientes"] += d["piezas_pendientes"]
-            seg["kg_pendientes"] = round((seg["kg_pendientes"] or 0) + (d["kg_pendientes"] or 0), 2)
-            if d["es_batiplane"]:
-                seg["batiplane"] = {
-                    "ots": d["ots"], "piezas_pendientes": d["piezas_pendientes"],
-                    "kg_pendientes": d["kg_pendientes"] or 0,
-                }
+        def segmento():
+            return {**vacio(), "batiplane": vacio()}
+
+        def acumular(seg, d):
+            grupos = (seg, seg["batiplane"]) if d["es_batiplane"] else (seg,)
+            for grupo in grupos:
+                grupo["ots"] += d["ots"]
+                grupo["piezas_pendientes"] += d["piezas_pendientes"]
+                grupo["kg_pendientes"] = round(grupo["kg_pendientes"] + (d["kg_pendientes"] or 0), 2)
+                grupo["ots_sin_peso"] += d["ots_sin_peso"]
+
+        def dia_vacio():
+            return {campo: segmento() for campo in ("inicial", "programado", "fundido")}
 
         por_fecha: dict[str, dict] = {}
-        for r in rows:
-            d = dict(r)
-            dia = por_fecha.setdefault(d["fecha"], {"fecha": d["fecha"], "inicial": vacio(), "programado": vacio(), "fundido": vacio()})
-            acumular(dia, d)
+        sin_fecha = dia_vacio()
+        for r in consultar(
+            "UCase(t.estadotrabajo)",
+            _CANTIDAD_OT_ACTIVA_CALENDARIO_ACCESS,
+            f"{_FILTRO_OT_ACTIVA_CALENDARIO_ACCESS} AND {_CORTE_OT_VENCIDA_CALENDARIO_ACCESS}",
+        ):
+            fecha = r["fecha"]
+            dia = sin_fecha if fecha is None else por_fecha.setdefault(fecha, {"fecha": fecha, **dia_vacio()})
+            acumular(dia[_ESTADO_A_CAMPO[r["estado"]]], r)
 
-        sin_fecha = {"inicial": vacio(), "programado": vacio(), "fundido": vacio()}
-        for r in sin_fecha_rows:
-            acumular(sin_fecha, dict(r))
-
-        for dia in list(por_fecha.values()) + [sin_fecha]:
-            for campo in ("inicial", "programado", "fundido"):
-                dia[campo].setdefault("batiplane", {"ots": 0, "piezas_pendientes": 0, "kg_pendientes": 0})
-
-        return {"dias": sorted(por_fecha.values(), key=lambda x: x["fecha"]), "sin_fecha": sin_fecha}
+        resultado = {"dias": sorted(por_fecha.values(), key=lambda d: d["fecha"]), "sin_fecha": sin_fecha}
+        if incluir_entregadas:
+            entregadas: dict[str, dict] = {}
+            sin_fecha["entregado"] = segmento()
+            for r in consultar("NULL", "t.cantidadentregada", _FILTRO_OT_ENTREGADA_ACCESS):
+                fecha = r["fecha"]
+                seg = sin_fecha["entregado"] if fecha is None else entregadas.setdefault(fecha, segmento())
+                acumular(seg, r)
+            resultado["entregadas"] = entregadas
+        return resultado
     finally:
         conn.close()
 
@@ -2321,6 +2833,7 @@ def dashboard_pendiente_fundir_detalle(
     fecha: Optional[str] = Query(None),
     olvidadas: bool = Query(False),
     user: Optional[dict] = Depends(_get_auth_user_optional),
+    solo_entregadas: bool = False,
 ):
     """Lista de OTs (Trabajos) individuales detras de un numero de
     dashboard_pendiente_fundir (codigo+estado, clic en una barra) o de
@@ -2329,85 +2842,91 @@ def dashboard_pendiente_fundir_detalle(
     ya dice la suya). Usa el mismo criterio de OT activa que los gráficos,
     para que la lista SIEMPRE coincida
     exacto con el total que el usuario tocó. Incluye Batiplane -- cada fila
-    ya dice de qué cliente es (codigo_cliente/cliente_nombre)."""
+    ya dice de qué cliente es (codigo_cliente/cliente_nombre). Con
+    solo_entregadas devuelve las OT con piezas entregadas."""
+    meses = max(1, min(meses, 60))
     conn = get_db()
     try:
         _trabajo_oculto_purgar_cambiados(conn)
         where = [
-            "upper(t.estadotrabajo) IN ('I', 'P', 'F')",
-            "upper(p.estadopedido)  NOT IN ('K','D')",
-            "upper(idp.estadoitem)  NOT IN ('K','D')",
-            "t.\"códdeagregados\" NOT IN ('--', '4', 'Ar', 'ar', 'AR')",
-            "t.iditemtrabajo NOT IN (SELECT trabajo_id FROM _trabajo_oculto)",
+            _FILTRO_OT_ENTREGADA_ACCESS if solo_entregadas else _FILTRO_OT_ACTIVA_CALENDARIO_ACCESS,
+            "t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')",
+            _ocultos_condicion_access(conn),
+            # Mismo filtro de antigüedad de OT que dashboard_pendiente_fundir_calendario
+            # -- faltaba acá (meses se recibía pero nunca se usaba), así que una OT
+            # vieja (por fechacargaot/fechapedido) que el calendario ya excluye de su
+            # total seguía apareciendo en este detalle, rompiendo la garantía de que
+            # la lista coincide exacto con lo que el usuario tocó.
+            "IIF(t.fechacargaot IS NULL, p.fechapedido, t.fechacargaot) >= DateAdd('m', ?, DateValue(Now()))",
         ]
-        params: list = []
-        if olvidadas:
+        params: list = [-meses]
+        if olvidadas and not solo_entregadas:
             where.extend([
-                "upper(t.estadotrabajo) = 'P'",
+                "UCase(t.estadotrabajo) IN ('P', 'O', 'C')",
                 "t.fechaprevista IS NOT NULL",
-                "date(t.fechaprevista) < date('now', '-1 month')",
+                "t.fechaprevista < DateAdd('m', -1, DateValue(Now()))",
             ])
-        else:
-            where.append("(upper(t.estadotrabajo) = 'F' OR t.fechaprevista IS NULL OR date(t.fechaprevista) >= date('now', '-1 month'))")
+        elif not solo_entregadas:
+            where.append(_CORTE_OT_VENCIDA_CALENDARIO_ACCESS)
         if codigo:
-            where.append('t."códdeagregados" = ?')
+            where.append("t.CódDeAgregados = ?")
             params.append(codigo)
         if estado:
-            where.append("upper(t.estadotrabajo) = ?")
+            where.append("UCase(t.estadotrabajo) = ?")
             params.append(estado.upper())
         if fecha:
-            where.append("date(t.fechaprevista) = ?")
+            where.append("Format(t.fechaprevista, 'yyyy-mm-dd') = ?")
             params.append(fecha)
 
-        rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + f"""
-            , base AS (
-                SELECT
-                    t.iditemtrabajo AS ot_id,
-                    t.estadotrabajo AS estado,
-                    t.fechaprevista,
-                    p.fechapedido,
-                    t."códdeagregados" AS codigo_material,
-                    COALESCE(tm.sobrenombrematerial, t."códdeagregados") AS material,
-                    np.nombrepieza,
-                    np.códigopiezapuestoporcliente AS codigo_pieza,
-                    p.códigocliente AS codigo_cliente,
-                    COALESCE(c.nombrefantasía, c.nombrecliente) AS cliente_nombre,
-                    COALESCE(np.coefcompl, 1) AS coefcompl,
-                    CASE WHEN upper(t.estadotrabajo) IN ('I', 'P')
-                         THEN (t.cantidad - COALESCE(t.cantidadfundida, 0))
-                         ELSE COALESCE(t.cantidadproducida, 0) END AS pendientes,
-                    CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END AS peso_efectivo,
-                    CASE WHEN ppr.es_por_kg
-                         THEN ppr.precio * (CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END)
-                         ELSE ppr.precio END AS precio_efectivo
-                FROM Trabajos t
-                JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-                JOIN Pedidos p             ON p.idpedido = idp.idpedido
-                JOIN Clientes c            ON c.códigocliente = p.códigocliente
-                LEFT JOIN TiposMaterial tm ON tm."códmaterial" = CAST(t."códdeagregados" AS TEXT)
-                LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza
-                LEFT JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza
-                LEFT JOIN piezas_peso pz    ON pz.pieza_id = np.id
-                LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-                WHERE {' AND '.join(where)}
-            )
+        cantidad = "t.cantidadentregada" if solo_entregadas else _CANTIDAD_OT_ACTIVA_CALENDARIO_ACCESS
+        rows = access_directo.ejecutar(f"""
             SELECT
                 ot_id, estado, fechaprevista, fechapedido,
                 codigo_material, material, nombrepieza, codigo_pieza,
                 codigo_cliente, cliente_nombre, pendientes,
                 peso_efectivo * coefcompl AS peso_unitario,
-                ROUND(pendientes * peso_efectivo * coefcompl, 2) AS kg_pendientes,
+                peso_efectivo IS NULL AS sin_peso,
+                Round(pendientes * peso_efectivo * coefcompl, 2) AS kg_pendientes,
                 precio_efectivo AS precio_unitario,
-                ROUND(pendientes * precio_efectivo, 2) AS pesos_pendientes
-            FROM base
+                Round(pendientes * precio_efectivo, 2) AS pesos_pendientes
+            FROM (
+                SELECT
+                    t.iditemtrabajo AS ot_id,
+                    t.estadotrabajo AS estado,
+                    t.fechaprevista,
+                    p.fechapedido,
+                    t.CódDeAgregados AS codigo_material,
+                    IIF(tm.SobrenombreMaterial IS NULL, t.CódDeAgregados, tm.SobrenombreMaterial) AS material,
+                    np.NombrePieza AS nombrepieza,
+                    np.CódigoPiezaPuestoPorCliente AS codigo_pieza,
+                    p.CódigoCliente AS codigo_cliente,
+                    IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) AS cliente_nombre,
+                    IIF(np.CoefCompl IS NULL, 1, np.CoefCompl) AS coefcompl,
+                    {cantidad} AS pendientes,
+                    IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio) AS peso_efectivo,
+                    IIF(ppr.es_por_kg, ppr.precio * IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio), ppr.precio) AS precio_efectivo
+                FROM (((((((Trabajos t
+                    INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+                    INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+                    INNER JOIN Clientes c ON c.CódigoCliente = p.CódigoCliente)
+                    LEFT JOIN TiposMaterial tm ON tm.CódMaterial = CStr(t.CódDeAgregados))
+                    LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+                    LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.idpesopieza)
+                    LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+                    LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+                WHERE {' AND '.join(where)}
+            ) AS base
             ORDER BY fechaprevista IS NULL, fechaprevista, ot_id
-        """, params).fetchall()
+        """, params)
 
         est = _est_map(conn)
         result = []
         for r in rows:
             d = dict(r)
-            d["estado_label"] = est.get(d["estado"] or "", d["estado"] or "")
+            if solo_entregadas:
+                d.update(estado_label="Entregada", entregada=True)
+            else:
+                d["estado_label"] = est.get(d["estado"] or "", d["estado"] or "")
             result.append(d)
         if not _tiene_precios(user):
             _redactar_precios(result)
@@ -2427,7 +2946,8 @@ _CTE_PROYECCION_BASE = """
             t.estadotrabajo AS estado,
             strftime('%Y', t.fechaprevista) AS año,
             strftime('%m', t.fechaprevista) AS mes,
-            CASE WHEN upper(t.estadotrabajo) IN ('I', 'P')
+            -- O/C (Impreso/Confirmado) son pre-fundición igual que I/P.
+            CASE WHEN upper(t.estadotrabajo) IN ('I', 'P', 'O', 'C')
                  THEN (t.cantidad - COALESCE(t.cantidadfundida, 0))
                  ELSE COALESCE(t.cantidadproducida, 0) END AS pendientes,
             np.nombrepieza AS nombrepieza,
@@ -2443,9 +2963,9 @@ _CTE_PROYECCION_BASE = """
         LEFT JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza
         LEFT JOIN piezas_peso pz    ON pz.pieza_id = np.id
         LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-        WHERE upper(t.estadotrabajo) IN ('I', 'P', 'F')
-          AND upper(p.estadopedido)  NOT IN ('K','D')
-          AND upper(idp.estadoitem)  NOT IN ('K','D')
+        WHERE upper(t.estadotrabajo) IN ('I', 'P', 'O', 'C', 'F')
+          AND upper(p.estadopedido)  NOT IN ('K','D','A','B')
+          AND upper(idp.estadoitem)  NOT IN ('K','D','A','B')
           AND t."códdeagregados" NOT IN ('--', '4', 'Ar', 'ar', 'AR')
           AND (upper(t.estadotrabajo) = 'F'
                OR t.fechaprevista IS NULL
@@ -2454,6 +2974,44 @@ _CTE_PROYECCION_BASE = """
 """
 _KG_EXPR = "ROUND(SUM(pendientes * peso_efectivo * coefcompl), 2)"
 _PESOS_EXPR = "ROUND(SUM(pendientes * precio_efectivo), 2)"
+
+
+# Access directo -- equivalente Jet/ACE de _CTE_PROYECCION_BASE: mismas
+# expresiones ya validadas en dashboard_pendiente_fundir (IIF en vez de
+# CASE WHEN/COALESCE, _piezas_peso_access/_piezas_precio_access en vez de
+# las CTEs, _CORTE_OT_VENCIDA_CALENDARIO_ACCESS para el mismo corte de
+# antigüedad). anio/mes van con alias ASCII (Year()/Month(), sin el
+# padding a 2 dígitos que daba strftime) -- el frontend ya tolera mes
+# numérico vía parseInt (ver _renderTrendBarras), no hace falta re-formatear.
+def _proyeccion_pipeline_base_access() -> str:
+    return f"""(
+        SELECT
+            t.estadotrabajo AS estado,
+            Year(t.fechaprevista) AS anio,
+            Month(t.fechaprevista) AS mes,
+            IIF(UCase(t.estadotrabajo) IN ('I', 'P', 'O', 'C'),
+                t.cantidad - IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida),
+                IIF(t.cantidadproducida IS NULL, 0, t.cantidadproducida)) AS pendientes,
+            IIF(np.CoefCompl IS NULL, 1, np.CoefCompl) AS coefcompl,
+            IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio) AS peso_efectivo,
+            IIF(ppr.es_por_kg, ppr.precio * IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio), ppr.precio) AS precio_efectivo
+        FROM (((((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+            INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+            LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+            LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.idpesopieza)
+            LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+            LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+        WHERE UCase(t.estadotrabajo) IN ('I', 'P', 'O', 'C', 'F')
+          AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
+          AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
+          AND t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')
+          AND {_CORTE_OT_VENCIDA_CALENDARIO_ACCESS}
+    ) AS base"""
+
+
+_KG_EXPR_ACCESS = "Round(SUM(pendientes * peso_efectivo * coefcompl), 2)"
+_PESOS_EXPR_ACCESS = "Round(SUM(pendientes * precio_efectivo), 2)"
 
 
 @app.get("/api/dashboard/proyeccion_pipeline")
@@ -2465,35 +3023,55 @@ def dashboard_proyeccion_pipeline(user: Optional[dict] = Depends(_get_auth_user_
     puede ser de cualquier año si esta atrasada) alimenta el drill-down mensual,
     para poner cada Programada/Fundida en su mes de entrega en vez de todas
     juntas en el ultimo mes con datos."""
-    conn = get_db()
-    try:
-        rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + _CTE_PROYECCION_BASE + f"""
-            SELECT estado, COUNT(*) AS ots, SUM(pendientes) AS piezas, {_KG_EXPR} AS kg, {_PESOS_EXPR} AS pesos
-            FROM base
-            GROUP BY estado
-        """).fetchall()
-        por_estado = {r["estado"]: dict(r) for r in rows}
-        vacio = {"ots": 0, "piezas": 0, "kg": 0, "pesos": 0}
+    vacio = {"ots": 0, "piezas": 0, "kg": 0, "pesos": 0}
 
-        mes_rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + _CTE_PROYECCION_BASE + f"""
-            SELECT estado, año, mes, COUNT(*) AS ots, SUM(pendientes) AS piezas, {_KG_EXPR} AS kg, {_PESOS_EXPR} AS pesos
-            FROM base
-            WHERE año IS NOT NULL
-            GROUP BY estado, año, mes
-            ORDER BY año, mes
-        """).fetchall()
+    # O/C se re-etiquetan a 'P' acá (no en el SQL, que agrupa por estado
+    # crudo) para que el resto de la función -- y el frontend, que suma
+    # por_mes mirando r.estado === 'P' -- no tengan que saber que existen;
+    # mismo criterio de "programado" que _ESTADO_A_CAMPO.
+    def _campo_estado(estado):
+        return 'P' if estado in ('O', 'C') else estado
 
-        resultado = {
-            "inicial":    por_estado.get("I", vacio),
-            "programado": por_estado.get("P", vacio),
-            "fundido":    por_estado.get("F", vacio),
-            "por_mes":    [dict(r) for r in mes_rows],
-        }
-        if not _tiene_precios(user):
-            _redactar_precios(resultado)
-        return resultado
-    finally:
-        conn.close()
+    def _acumular(acc, d):
+        acc["ots"]    += d["ots"] or 0
+        acc["piezas"] += d["piezas"] or 0
+        acc["kg"]     = round((acc["kg"] or 0) + (d["kg"] or 0), 2)
+        acc["pesos"]  = round((acc["pesos"] or 0) + (d["pesos"] or 0), 2)
+
+    base = _proyeccion_pipeline_base_access()
+    rows = access_directo.ejecutar(f"""
+        SELECT estado, COUNT(*) AS ots, SUM(pendientes) AS piezas, {_KG_EXPR_ACCESS} AS kg, {_PESOS_EXPR_ACCESS} AS pesos
+        FROM {base}
+        GROUP BY estado
+    """)
+    por_estado: dict = {}
+    for d in rows:
+        acc = por_estado.setdefault(_campo_estado(d["estado"]), dict(vacio))
+        _acumular(acc, d)
+
+    mes_rows_raw = access_directo.ejecutar(f"""
+        SELECT estado, anio, mes, COUNT(*) AS ots, SUM(pendientes) AS piezas, {_KG_EXPR_ACCESS} AS kg, {_PESOS_EXPR_ACCESS} AS pesos
+        FROM {base}
+        WHERE anio IS NOT NULL
+        GROUP BY estado, anio, mes
+        ORDER BY anio, mes
+    """)
+    mes_acc: dict = {}
+    for d in mes_rows_raw:
+        estado = _campo_estado(d["estado"])
+        clave = (estado, d["anio"], d["mes"])
+        acc = mes_acc.setdefault(clave, {"estado": estado, "año": d["anio"], "mes": d["mes"], **vacio})
+        _acumular(acc, d)
+
+    resultado = {
+        "inicial":    por_estado.get("I", vacio),
+        "programado": por_estado.get("P", vacio),
+        "fundido":    por_estado.get("F", vacio),
+        "por_mes":    sorted(mes_acc.values(), key=lambda x: (x["año"], x["mes"])),
+    }
+    if not _tiene_precios(user):
+        _redactar_precios(resultado)
+    return resultado
 
 
 @app.get("/api/dashboard/pendiente_fundir/sin_peso")
@@ -2509,45 +3087,54 @@ def dashboard_pendiente_fundir_sin_peso(meses: int = 6):
     llenara) con exactamente esa forma, asi que se reutiliza en vez de crear
     una nueva."""
     meses = max(1, min(meses, 60))
-    conn = get_db()
-    try:
-        rows = conn.execute(_CTE_PIEZAS_PESO + """
-            SELECT
-                np.id                                       AS pieza_id,
-                np.nombrepieza                              AS nombre,
-                np."códigopiezapuestoporcliente"            AS codigo_pieza,
-                COALESCE(tm.sobrenombrematerial, t."códdeagregados") AS material,
-                COUNT(DISTINCT t.iditemtrabajo)              AS ots,
-                SUM(t.cantidad - COALESCE(t.cantidadfundida, 0)) AS piezas_pendientes,
-                MAX(t.iditemtrabajo)                         AS ultima_ot_id,
-                (SELECT fdm.enlacefotomodelo
-                 FROM PiezasPorModelo ppm2
-                 JOIN FotosDeModelos fdm
-                   ON fdm."códigomodelo" = ppm2."códmodelo"
-                  AND fdm.habilitada = 'True'
-                 WHERE ppm2."códpieza" = np.id
-                 LIMIT 1)                                    AS foto
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-            JOIN Pedidos p             ON p.idpedido = idp.idpedido
-            LEFT JOIN TiposMaterial tm ON tm."códmaterial" = CAST(t."códdeagregados" AS TEXT)
-            LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza
-            LEFT JOIN piezas_peso pz   ON pz.pieza_id = np.id
-            WHERE upper(t.estadotrabajo) NOT IN ('K','D','A','B')
-              AND upper(p.estadopedido)  NOT IN ('K','D')
-              AND upper(idp.estadoitem)  NOT IN ('K','D')
-              AND COALESCE(t.cantidadfundida, 0) < t.cantidad
-              AND t."códdeagregados" NOT IN ('--', '4', 'Ar', 'ar', 'AR')
-              AND COALESCE(t.fechacargaot, p.fechapedido) >= date('now', ? || ' months')
+    # Access directo: mismo criterio que la versión SQLite de arriba (ver
+    # dashboard_pendiente_fundir para el mismo patrón de IIF/subconsulta en
+    # vez de CASE WHEN/COALESCE/CTE). Dos gotchas nuevos encontrados acá:
+    # (1) FotosDeModelos.Habilitada es un booleano real en Access (no el texto
+    # 'True' que tenía el espejo SQLite) -- comparar con el booleano sin
+    # comillas. (2) ORDER BY por el alias de un agregado (ej. piezas_pendientes)
+    # en una query con un "?" dentro de una subconsulta anidada hace que el
+    # driver OleDb de Jet/ACE cuente mal los parámetros y tire "no se han
+    # especificado valores para algunos de los parámetros requeridos" -- hay
+    # que repetir la expresión agregada completa en el ORDER BY, nunca el alias.
+    rows = access_directo.ejecutar(f"""
+        SELECT pieza_id, nombre, codigo_pieza, material,
+               COUNT(*) AS ots, SUM(pendientes) AS piezas_pendientes,
+               MAX(ot_id) AS ultima_ot_id, MAX(foto) AS foto
+        FROM (
+            SELECT np.ID AS pieza_id, np.NombrePieza AS nombre,
+                   np.CódigoPiezaPuestoPorCliente AS codigo_pieza,
+                   IIF(tm.SobrenombreMaterial IS NULL, t.CódDeAgregados, tm.SobrenombreMaterial) AS material,
+                   t.iditemtrabajo AS ot_id,
+                   t.cantidad - IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida) AS pendientes,
+                   (SELECT TOP 1 fdm.EnlaceFotoModelo
+                    FROM PiezasPorModelo ppm2
+                    INNER JOIN FotosDeModelos fdm ON fdm.CódigoModelo = ppm2.CódModelo
+                    WHERE ppm2.CódPieza = np.ID AND fdm.Habilitada = True) AS foto
+            FROM ((((Trabajos t
+                INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+                INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+                LEFT JOIN TiposMaterial tm ON tm.CódMaterial = CStr(t.CódDeAgregados))
+                LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+                LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID
+            WHERE UCase(t.estadotrabajo) NOT IN ('K','D','A','B')
+              AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
+              AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
+              AND IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida) < t.cantidad
+              AND t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')
+              AND IIF(t.fechacargaot IS NULL, p.fechapedido, t.fechacargaot) >= DateAdd('m', ?, DateValue(Now()))
               AND pz.peso_promedio IS NULL
-            GROUP BY np.id, material
-            ORDER BY piezas_pendientes DESC
-        """, (f"-{meses}",)).fetchall()
-        result = [dict(r) for r in rows]
+        ) AS base
+        GROUP BY pieza_id, nombre, codigo_pieza, material
+        ORDER BY SUM(pendientes) DESC
+    """, [-meses])
+    result = [dict(r) for r in rows]
 
-        pieza_ids = [r["pieza_id"] for r in result if r["pieza_id"] is not None]
-        vistas_desde: dict[int, str] = {}
-        if pieza_ids:
+    pieza_ids = [r["pieza_id"] for r in result if r["pieza_id"] is not None]
+    vistas_desde: dict[int, str] = {}
+    if pieza_ids:
+        conn = get_db()
+        try:
             hoy = date_cls.today().isoformat()
             qs = ",".join("?" * len(pieza_ids))
             existentes = conn.execute(
@@ -2566,10 +3153,10 @@ def dashboard_pendiente_fundir_sin_peso(meses: int = 6):
                 """, (r["pieza_id"], r["nombre"], hoy, hoy, r["ultima_ot_id"]))
                 r["visto_desde"] = vistas_desde.get(r["pieza_id"], hoy)
             conn.commit()
+        finally:
+            conn.close()
 
-        return result
-    finally:
-        conn.close()
+    return result
 
 
 @app.get("/api/dashboard/pendiente_fundir/sin_precio")
@@ -2580,48 +3167,49 @@ def dashboard_pendiente_fundir_sin_precio(meses: int = 6):
     dashboard_pendiente_fundir_sin_peso: registra cada pieza en
     _piezas_sin_precio para ver hace cuanto viene siendo un problema."""
     meses = max(1, min(meses, 60))
-    conn = get_db()
-    try:
-        rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + """
-            SELECT
-                np.id                                       AS pieza_id,
-                np.nombrepieza                              AS nombre,
-                np."códigopiezapuestoporcliente"            AS codigo_pieza,
-                COALESCE(tm.sobrenombrematerial, t."códdeagregados") AS material,
-                COUNT(DISTINCT t.iditemtrabajo)              AS ots,
-                SUM(t.cantidad - COALESCE(t.cantidadfundida, 0)) AS piezas_pendientes,
-                MAX(t.iditemtrabajo)                         AS ultima_ot_id,
-                CASE WHEN ppr.precio IS NULL THEN 'sin tarifa cargada'
-                     ELSE 'tarifa por kg, sin peso de la pieza' END AS motivo,
-                (SELECT fdm.enlacefotomodelo
-                 FROM PiezasPorModelo ppm2
-                 JOIN FotosDeModelos fdm
-                   ON fdm."códigomodelo" = ppm2."códmodelo"
-                  AND fdm.habilitada = 'True'
-                 WHERE ppm2."códpieza" = np.id
-                 LIMIT 1)                                    AS foto
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-            JOIN Pedidos p             ON p.idpedido = idp.idpedido
-            LEFT JOIN TiposMaterial tm ON tm."códmaterial" = CAST(t."códdeagregados" AS TEXT)
-            LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza
-            LEFT JOIN piezas_peso pz    ON pz.pieza_id = np.id
-            LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-            WHERE upper(t.estadotrabajo) NOT IN ('K','D','A','B')
-              AND upper(p.estadopedido)  NOT IN ('K','D')
-              AND upper(idp.estadoitem)  NOT IN ('K','D')
-              AND COALESCE(t.cantidadfundida, 0) < t.cantidad
-              AND t."códdeagregados" NOT IN ('--', '4', 'Ar', 'ar', 'AR')
-              AND COALESCE(t.fechacargaot, p.fechapedido) >= date('now', ? || ' months')
+    # Access directo: mismo patrón y mismos dos gotchas que
+    # dashboard_pendiente_fundir_sin_peso (Habilitada booleano real, ORDER BY
+    # con la expresión agregada completa en vez del alias).
+    rows = access_directo.ejecutar(f"""
+        SELECT pieza_id, nombre, codigo_pieza, material, motivo,
+               COUNT(*) AS ots, SUM(pendientes) AS piezas_pendientes,
+               MAX(ot_id) AS ultima_ot_id, MAX(foto) AS foto
+        FROM (
+            SELECT np.ID AS pieza_id, np.NombrePieza AS nombre,
+                   np.CódigoPiezaPuestoPorCliente AS codigo_pieza,
+                   IIF(tm.SobrenombreMaterial IS NULL, t.CódDeAgregados, tm.SobrenombreMaterial) AS material,
+                   t.iditemtrabajo AS ot_id,
+                   t.cantidad - IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida) AS pendientes,
+                   IIF(ppr.precio IS NULL, 'sin tarifa cargada', 'tarifa por kg, sin peso de la pieza') AS motivo,
+                   (SELECT TOP 1 fdm.EnlaceFotoModelo
+                    FROM PiezasPorModelo ppm2
+                    INNER JOIN FotosDeModelos fdm ON fdm.CódigoModelo = ppm2.CódModelo
+                    WHERE ppm2.CódPieza = np.ID AND fdm.Habilitada = True) AS foto
+            FROM (((((Trabajos t
+                INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+                INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+                LEFT JOIN TiposMaterial tm ON tm.CódMaterial = CStr(t.CódDeAgregados))
+                LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+                LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+                LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+            WHERE UCase(t.estadotrabajo) NOT IN ('K','D','A','B')
+              AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
+              AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
+              AND IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida) < t.cantidad
+              AND t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')
+              AND IIF(t.fechacargaot IS NULL, p.fechapedido, t.fechacargaot) >= DateAdd('m', ?, DateValue(Now()))
               AND (ppr.precio IS NULL OR (ppr.es_por_kg AND pz.peso_promedio IS NULL))
-            GROUP BY np.id, material
-            ORDER BY piezas_pendientes DESC
-        """, (f"-{meses}",)).fetchall()
-        result = [dict(r) for r in rows]
+        ) AS base
+        GROUP BY pieza_id, nombre, codigo_pieza, material, motivo
+        ORDER BY SUM(pendientes) DESC
+    """, [-meses])
+    result = [dict(r) for r in rows]
 
-        pieza_ids = [r["pieza_id"] for r in result if r["pieza_id"] is not None]
-        vistas_desde: dict[int, str] = {}
-        if pieza_ids:
+    pieza_ids = [r["pieza_id"] for r in result if r["pieza_id"] is not None]
+    vistas_desde: dict[int, str] = {}
+    if pieza_ids:
+        conn = get_db()
+        try:
             hoy = date_cls.today().isoformat()
             qs = ",".join("?" * len(pieza_ids))
             existentes = conn.execute(
@@ -2640,10 +3228,10 @@ def dashboard_pendiente_fundir_sin_precio(meses: int = 6):
                 """, (r["pieza_id"], r["nombre"], hoy, hoy, r["ultima_ot_id"]))
                 r["visto_desde"] = vistas_desde.get(r["pieza_id"], hoy)
             conn.commit()
+        finally:
+            conn.close()
 
-        return result
-    finally:
-        conn.close()
+    return result
 
 
 @app.get("/api/dashboard/precio_kg_distribucion")
@@ -2686,151 +3274,159 @@ def dashboard_precio_kg_distribucion(meses: int = Query(12), material: Optional[
         return {"n_piezas": 0, "promedio": None, "mediana": None, "bins": [], "bajo_rango": 0, "sobre_rango": 0,
                 "top_clientes": [], "materiales": []}
     meses = max(0, min(meses, 600))
-    conn = get_db()
-    try:
-        params: list = []
-        filtro_fecha = ""
-        if meses:
-            filtro_fecha = ("AND ppr.fechaprecio >= date('now', ? || ' months')"
-                             " AND pup.ultima_produccion >= date('now', ? || ' months')")
-            params.append(f"-{meses}")
-            params.append(f"-{meses}")
+    # Access directo: NULLIF no está disponible en Jet/ACE, pero no hace
+    # falta -- _piezas_peso_access() ya filtra PesoPieza > 0 antes de
+    # promediar, así que peso_promedio nunca es exactamente 0 (NULL o >0),
+    # y precio/NULL da NULL igual en los dos motores. Gotcha real encontrado
+    # acá: _piezas_precio_access() no exponía fechaprecio -- una columna no
+    # resuelta en una query parametrizada de Jet/ACE no tira "columna no
+    # encontrada", el driver OleDb la trata como un parámetro implícito más
+    # y después tira el mismo "no se han especificado valores para los
+    # parámetros" que el gotcha de ORDER BY por alias (ver sin_peso) -- ese
+    # mensaje genérico hay que leerlo primero como "revisar nombres de
+    # columna" y recién después como "revisar el ORDER BY". Se agregó
+    # fechaprecio al SELECT de _piezas_precio_access (afecta solo a quien
+    # lo pida, no rompe a los consumidores que no lo usan).
+    params: list = []
+    filtro_fecha = ""
+    if meses:
+        filtro_fecha = ("AND ppr.fechaprecio >= DateAdd('m', ?, DateValue(Now()))"
+                         " AND pup.ultima_produccion >= DateAdd('m', ?, DateValue(Now()))")
+        params.append(-meses)
+        params.append(-meses)
 
-        rows_todas = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + _CTE_PIEZAS_ULTIMA_PRODUCCION + f"""
-            SELECT np.id AS pieza_id, np.nombrepieza,
-                   np."códcliente" AS codigo_cliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) AS cliente_nombre,
-                   np."códdeagregados" AS codigo_material,
-                   COALESCE(tm.sobrenombrematerial, np."códdeagregados") AS material_nombre,
-                   CASE WHEN ppr.es_por_kg THEN ppr.precio
-                        ELSE ppr.precio / NULLIF(pz.peso_promedio, 0) END AS precio_kg
-            FROM NombreDePiezas np
-            JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-            LEFT JOIN piezas_peso pz ON pz.pieza_id = np.id
-            LEFT JOIN Clientes c    ON c."códigocliente" = np."códcliente"
-            LEFT JOIN TiposMaterial tm ON tm."códmaterial" = CAST(np."códdeagregados" AS TEXT)
-            LEFT JOIN piezas_ultima_produccion pup ON pup.pieza_id = np.id
-            WHERE (ppr.es_por_kg OR pz.peso_promedio IS NOT NULL)
-              {filtro_fecha}
-        """, params).fetchall()
+    rows_todas = access_directo.ejecutar(f"""
+        SELECT np.ID AS pieza_id, np.NombrePieza AS nombrepieza,
+               np.CódCliente AS codigo_cliente,
+               IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) AS cliente_nombre,
+               np.CódDeAgregados AS codigo_material,
+               IIF(tm.SobrenombreMaterial IS NULL, np.CódDeAgregados, tm.SobrenombreMaterial) AS material_nombre,
+               IIF(ppr.es_por_kg, ppr.precio, ppr.precio / pz.peso_promedio) AS precio_kg
+        FROM ((((NombreDePiezas np
+            INNER JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID)
+            LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+            LEFT JOIN Clientes c ON c.CódigoCliente = np.CódCliente)
+            LEFT JOIN TiposMaterial tm ON tm.CódMaterial = CStr(np.CódDeAgregados))
+            LEFT JOIN {_piezas_ultima_produccion_access()} pup ON pup.pieza_id = np.ID
+        WHERE (ppr.es_por_kg OR pz.peso_promedio IS NOT NULL)
+          {filtro_fecha}
+    """, params)
 
-        # Lista de materiales para el combo -- del catálogo completo (antes de
-        # aplicar el propio filtro), mismos códigos placeholder excluidos que
-        # dashboard_pendiente_fundir ("--"/"4"/variantes de "Ar" = sin material
-        # real cargado).
-        _EXCLUIR_MATERIAL = ("--", "-", "4", "Ar", "ar", "AR")
-        por_material_combo: dict = {}
-        for r in rows_todas:
-            cod = r["codigo_material"]
-            if cod is None or cod in _EXCLUIR_MATERIAL:
+    # Lista de materiales para el combo -- del catálogo completo (antes de
+    # aplicar el propio filtro), mismos códigos placeholder excluidos que
+    # dashboard_pendiente_fundir ("--"/"4"/variantes de "Ar" = sin material
+    # real cargado).
+    _EXCLUIR_MATERIAL = ("--", "-", "4", "Ar", "ar", "AR")
+    por_material_combo: dict = {}
+    for r in rows_todas:
+        cod = r["codigo_material"]
+        if cod is None or cod in _EXCLUIR_MATERIAL:
+            continue
+        g = por_material_combo.setdefault(cod, {"codigo": cod, "nombre": r["material_nombre"], "n_piezas": 0})
+        g["n_piezas"] += 1
+    materiales = sorted(por_material_combo.values(), key=lambda g: (g["nombre"] or "").lower())
+
+    rows = [r for r in rows_todas if r["codigo_material"] == material] if material else rows_todas
+
+    valores = sorted(r["precio_kg"] for r in rows if r["precio_kg"] and r["precio_kg"] > 0)
+    n = len(valores)
+    if n < 5:
+        return {"n_piezas": n, "promedio": None, "mediana": None, "bins": [], "bajo_rango": 0, "sobre_rango": 0,
+                "top_clientes": [], "materiales": materiales}
+
+    promedio = round(sum(valores) / n, 2)
+    mitad = n // 2
+    mediana = valores[mitad] if n % 2 else round((valores[mitad - 1] + valores[mitad]) / 2, 2)
+
+    # Recorte visual a p1-p99: una sola pieza con un precio absurdo (hay casos
+    # reales, ej. una fila de prueba a $1.000.000/kg) aplastaria el resto de
+    # las barras contra el eje. El promedio/mediana de arriba ya usan TODOS
+    # los valores -- el recorte es solo para que el histograma se pueda leer.
+    #
+    # Limites siempre semiabiertos [desde, hasta) para que ningun valor caiga
+    # en dos barras a la vez (o en ninguna) cuando empata justo en un borde --
+    # dashboard_precio_kg_distribucion_detalle reproduce estos mismos limites
+    # al filtrar la lista detras de cada barra, para que cantidad y lista
+    # siempre coincidan exacto.
+    # p1/p99 se redondean ACA, antes de clasificar ningun valor -- son el
+    # mismo numero que el front recibe y despues manda de vuelta al pedir
+    # el detalle de una barra, asi que la clasificacion tiene que usar
+    # exactamente ese numero redondeado y no el crudo (si no, un valor a
+    # 0.005 del borde puede quedar de un lado al armar el histograma y del
+    # otro al filtrar su detalle).
+    p1  = round(valores[int(n * 0.01)], 2)
+    p99 = round(valores[min(n - 1, int(n * 0.99))], 2)
+    n_bins = 24
+    ancho = round((p99 - p1) / n_bins, 6) if p99 > p1 else 0
+
+    bajo_rango = sum(1 for v in valores if v < p1)
+    if ancho > 0:
+        sobre_rango = sum(1 for v in valores if v >= p99)
+        # Bordes redondeados PRIMERO (son los que se devuelven), clasificar
+        # cada valor contra esos bordes ya redondeados -- no contra p1+i*ancho
+        # crudo, que puede diferir en centesimos y correr un valor de barra
+        # cuando se recorta a 2 decimales para mostrar.
+        bordes = [round(p1 + i * ancho, 2) for i in range(n_bins + 1)]
+        bordes[-1] = p99
+        bins_normales = [{"tipo": "normal", "desde": bordes[i], "hasta": bordes[i + 1], "cantidad": 0}
+                          for i in range(n_bins)]
+        for v in valores:
+            if v < p1 or v >= p99:
                 continue
-            g = por_material_combo.setdefault(cod, {"codigo": cod, "nombre": r["material_nombre"], "n_piezas": 0})
-            g["n_piezas"] += 1
-        materiales = sorted(por_material_combo.values(), key=lambda g: (g["nombre"] or "").lower())
+            idx = bisect.bisect_right(bordes, v) - 1
+            idx = min(max(idx, 0), n_bins - 1)
+            bins_normales[idx]["cantidad"] += 1
+    else:
+        # Degenerado (>=99% de los valores empatados, p1==p99): un solo bin
+        # puntual -- desde==hasta, matcheado por igualdad exacta en vez de
+        # rango (ver _en_rango en dashboard_precio_kg_distribucion_detalle).
+        sobre_rango = sum(1 for v in valores if v > p99)
+        bins_normales = [{"tipo": "normal", "desde": p1, "hasta": p99, "cantidad": sum(1 for v in valores if v == p1)}]
 
-        rows = [r for r in rows_todas if r["codigo_material"] == material] if material else rows_todas
+    # Barras "menor a"/"mayor a" en cada punta -- mismas piezas que ya se
+    # contaban en bajo_rango/sobre_rango, ahora visibles y clickeables como
+    # cualquier otra barra (ver dashboard_precio_kg_distribucion_detalle,
+    # que acepta desde/hasta abiertos con None).
+    bins: list = []
+    if bajo_rango > 0:
+        bins.append({"tipo": "bajo", "desde": None, "hasta": p1, "cantidad": bajo_rango})
+    bins.extend(bins_normales)
+    if sobre_rango > 0:
+        bins.append({"tipo": "sobre", "desde": p99, "hasta": None, "cantidad": sobre_rango})
 
-        valores = sorted(r["precio_kg"] for r in rows if r["precio_kg"] and r["precio_kg"] > 0)
-        n = len(valores)
-        if n < 5:
-            return {"n_piezas": n, "promedio": None, "mediana": None, "bins": [], "bajo_rango": 0, "sobre_rango": 0,
-                    "top_clientes": [], "materiales": materiales}
+    # Top 10 clientes -- por cantidad de piezas con precio propio en este
+    # mismo catálogo filtrado (mismo "meses" que el histograma), no por
+    # facturación real (este endpoint es 100% catálogo de tarifas, no
+    # tiene entregas). Cada uno trae su propio promedio de $/kg para poder
+    # marcarlo como una línea vertical más en el gráfico.
+    por_cliente: dict = {}
+    for r in rows:
+        v = r["precio_kg"]
+        if not v or v <= 0:
+            continue
+        cod = r["codigo_cliente"]
+        if cod is None:
+            continue
+        grupo = por_cliente.setdefault(cod, {"codigo": cod, "nombre": r["cliente_nombre"], "valores": []})
+        grupo["valores"].append(v)
+    top_clientes = sorted(por_cliente.values(), key=lambda g: len(g["valores"]), reverse=True)[:10]
+    top_clientes = [{
+        "codigo": g["codigo"],
+        "nombre": g["nombre"],
+        "n_piezas": len(g["valores"]),
+        "promedio_precio_kg": round(sum(g["valores"]) / len(g["valores"]), 2),
+    } for g in top_clientes]
 
-        promedio = round(sum(valores) / n, 2)
-        mitad = n // 2
-        mediana = valores[mitad] if n % 2 else round((valores[mitad - 1] + valores[mitad]) / 2, 2)
-
-        # Recorte visual a p1-p99: una sola pieza con un precio absurdo (hay casos
-        # reales, ej. una fila de prueba a $1.000.000/kg) aplastaria el resto de
-        # las barras contra el eje. El promedio/mediana de arriba ya usan TODOS
-        # los valores -- el recorte es solo para que el histograma se pueda leer.
-        #
-        # Limites siempre semiabiertos [desde, hasta) para que ningun valor caiga
-        # en dos barras a la vez (o en ninguna) cuando empata justo en un borde --
-        # dashboard_precio_kg_distribucion_detalle reproduce estos mismos limites
-        # al filtrar la lista detras de cada barra, para que cantidad y lista
-        # siempre coincidan exacto.
-        # p1/p99 se redondean ACA, antes de clasificar ningun valor -- son el
-        # mismo numero que el front recibe y despues manda de vuelta al pedir
-        # el detalle de una barra, asi que la clasificacion tiene que usar
-        # exactamente ese numero redondeado y no el crudo (si no, un valor a
-        # 0.005 del borde puede quedar de un lado al armar el histograma y del
-        # otro al filtrar su detalle).
-        p1  = round(valores[int(n * 0.01)], 2)
-        p99 = round(valores[min(n - 1, int(n * 0.99))], 2)
-        n_bins = 24
-        ancho = round((p99 - p1) / n_bins, 6) if p99 > p1 else 0
-
-        bajo_rango = sum(1 for v in valores if v < p1)
-        if ancho > 0:
-            sobre_rango = sum(1 for v in valores if v >= p99)
-            # Bordes redondeados PRIMERO (son los que se devuelven), clasificar
-            # cada valor contra esos bordes ya redondeados -- no contra p1+i*ancho
-            # crudo, que puede diferir en centesimos y correr un valor de barra
-            # cuando se recorta a 2 decimales para mostrar.
-            bordes = [round(p1 + i * ancho, 2) for i in range(n_bins + 1)]
-            bordes[-1] = p99
-            bins_normales = [{"tipo": "normal", "desde": bordes[i], "hasta": bordes[i + 1], "cantidad": 0}
-                              for i in range(n_bins)]
-            for v in valores:
-                if v < p1 or v >= p99:
-                    continue
-                idx = bisect.bisect_right(bordes, v) - 1
-                idx = min(max(idx, 0), n_bins - 1)
-                bins_normales[idx]["cantidad"] += 1
-        else:
-            # Degenerado (>=99% de los valores empatados, p1==p99): un solo bin
-            # puntual -- desde==hasta, matcheado por igualdad exacta en vez de
-            # rango (ver _en_rango en dashboard_precio_kg_distribucion_detalle).
-            sobre_rango = sum(1 for v in valores if v > p99)
-            bins_normales = [{"tipo": "normal", "desde": p1, "hasta": p99, "cantidad": sum(1 for v in valores if v == p1)}]
-
-        # Barras "menor a"/"mayor a" en cada punta -- mismas piezas que ya se
-        # contaban en bajo_rango/sobre_rango, ahora visibles y clickeables como
-        # cualquier otra barra (ver dashboard_precio_kg_distribucion_detalle,
-        # que acepta desde/hasta abiertos con None).
-        bins: list = []
-        if bajo_rango > 0:
-            bins.append({"tipo": "bajo", "desde": None, "hasta": p1, "cantidad": bajo_rango})
-        bins.extend(bins_normales)
-        if sobre_rango > 0:
-            bins.append({"tipo": "sobre", "desde": p99, "hasta": None, "cantidad": sobre_rango})
-
-        # Top 10 clientes -- por cantidad de piezas con precio propio en este
-        # mismo catálogo filtrado (mismo "meses" que el histograma), no por
-        # facturación real (este endpoint es 100% catálogo de tarifas, no
-        # tiene entregas). Cada uno trae su propio promedio de $/kg para poder
-        # marcarlo como una línea vertical más en el gráfico.
-        por_cliente: dict = {}
-        for r in rows:
-            v = r["precio_kg"]
-            if not v or v <= 0:
-                continue
-            cod = r["codigo_cliente"]
-            if cod is None:
-                continue
-            grupo = por_cliente.setdefault(cod, {"codigo": cod, "nombre": r["cliente_nombre"], "valores": []})
-            grupo["valores"].append(v)
-        top_clientes = sorted(por_cliente.values(), key=lambda g: len(g["valores"]), reverse=True)[:10]
-        top_clientes = [{
-            "codigo": g["codigo"],
-            "nombre": g["nombre"],
-            "n_piezas": len(g["valores"]),
-            "promedio_precio_kg": round(sum(g["valores"]) / len(g["valores"]), 2),
-        } for g in top_clientes]
-
-        return {
-            "n_piezas": n,
-            "promedio": promedio,
-            "mediana": mediana,
-            "bins": bins,
-            "bajo_rango": bajo_rango,
-            "sobre_rango": sobre_rango,
-            "top_clientes": top_clientes,
-            "materiales": materiales,
-        }
-    finally:
-        conn.close()
+    return {
+        "n_piezas": n,
+        "promedio": promedio,
+        "mediana": mediana,
+        "bins": bins,
+        "bajo_rango": bajo_rango,
+        "sobre_rango": sobre_rango,
+        "top_clientes": top_clientes,
+        "materiales": materiales,
+    }
 
 
 @app.get("/api/dashboard/precio_kg_distribucion/detalle")
@@ -2854,68 +3450,65 @@ def dashboard_precio_kg_distribucion_detalle(
     if not _tiene_precios(user):
         return []
     meses = max(0, min(meses, 600))
-    conn = get_db()
-    try:
-        params: list = []
-        filtro_fecha = ""
-        if meses:
-            # Exige precio actualizado Y pieza realmente producida en la misma
-            # ventana -- ver el docstring de dashboard_precio_kg_distribucion
-            # (Access actualiza precios en masa, así que fechaprecio solo no
-            # alcanza para filtrar piezas obsoletas).
-            filtro_fecha = ("AND ppr.fechaprecio >= date('now', ? || ' months')"
-                             " AND pup.ultima_produccion >= date('now', ? || ' months')")
-            params.append(f"-{meses}")
-            params.append(f"-{meses}")
-        filtro_material = ""
-        if material:
-            filtro_material = 'AND np."códdeagregados" = ?'
-            params.append(material)
+    # Access directo: mismo patrón que dashboard_precio_kg_distribucion
+    # (NULLIF -> división directa, ver comentario ahí).
+    params: list = []
+    filtro_fecha = ""
+    if meses:
+        # Exige precio actualizado Y pieza realmente producida en la misma
+        # ventana -- ver el docstring de dashboard_precio_kg_distribucion
+        # (Access actualiza precios en masa, así que fechaprecio solo no
+        # alcanza para filtrar piezas obsoletas).
+        filtro_fecha = ("AND ppr.fechaprecio >= DateAdd('m', ?, DateValue(Now()))"
+                         " AND pup.ultima_produccion >= DateAdd('m', ?, DateValue(Now()))")
+        params.append(-meses)
+        params.append(-meses)
+    filtro_material = ""
+    if material:
+        filtro_material = "AND np.CódDeAgregados = ?"
+        params.append(material)
 
-        rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + _CTE_PIEZAS_ULTIMA_PRODUCCION + f"""
-            SELECT np.id AS pieza_id, np.nombrepieza,
-                   np."códigopiezapuestoporcliente"        AS codigo_pieza,
-                   np."códcliente"                          AS codigo_cliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) AS cliente_nombre,
-                   pz.peso_promedio                  AS peso_kg,
-                   ppr.precio                         AS precio_tarifa,
-                   ppr.es_por_kg,
-                   CASE WHEN ppr.es_por_kg THEN ppr.precio
-                        ELSE ppr.precio / NULLIF(pz.peso_promedio, 0) END AS precio_kg,
-                   ppr.fechaprecio,
-                   pup.ultima_produccion
-            FROM NombreDePiezas np
-            JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-            LEFT JOIN piezas_peso pz ON pz.pieza_id = np.id
-            LEFT JOIN Clientes c    ON c."códigocliente" = np."códcliente"
-            LEFT JOIN piezas_ultima_produccion pup ON pup.pieza_id = np.id
-            WHERE (ppr.es_por_kg OR pz.peso_promedio IS NOT NULL)
-              {filtro_fecha}
-              {filtro_material}
-        """, params).fetchall()
+    rows = access_directo.ejecutar(f"""
+        SELECT np.ID AS pieza_id, np.NombrePieza AS nombrepieza,
+               np.CódigoPiezaPuestoPorCliente AS codigo_pieza,
+               np.CódCliente AS codigo_cliente,
+               IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) AS cliente_nombre,
+               pz.peso_promedio AS peso_kg,
+               ppr.precio AS precio_tarifa,
+               ppr.es_por_kg,
+               IIF(ppr.es_por_kg, ppr.precio, ppr.precio / pz.peso_promedio) AS precio_kg,
+               ppr.fechaprecio,
+               pup.ultima_produccion
+        FROM (((NombreDePiezas np
+            INNER JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID)
+            LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+            LEFT JOIN Clientes c ON c.CódigoCliente = np.CódCliente)
+            LEFT JOIN {_piezas_ultima_produccion_access()} pup ON pup.pieza_id = np.ID
+        WHERE (ppr.es_por_kg OR pz.peso_promedio IS NOT NULL)
+          {filtro_fecha}
+          {filtro_material}
+    """, params)
 
-        # Mismos limites semiabiertos [desde, hasta) que arma
-        # dashboard_precio_kg_distribucion al separar bajo_rango/bins/
-        # sobre_rango -- si no, un valor empatado justo en un borde aparece en
-        # el conteo de una barra pero en la lista de la de al lado. desde==hasta
-        # es el caso degenerado (bin puntual, ver ese endpoint): matchea por
-        # igualdad exacta en vez de rango.
-        def _en_rango(v):
-            if v is None:
-                return False
-            if desde is None:
-                return v < hasta
-            if hasta is None:
-                return v >= desde
-            if desde == hasta:
-                return v == desde
-            return desde <= v < hasta
+    # Mismos limites semiabiertos [desde, hasta) que arma
+    # dashboard_precio_kg_distribucion al separar bajo_rango/bins/
+    # sobre_rango -- si no, un valor empatado justo en un borde aparece en
+    # el conteo de una barra pero en la lista de la de al lado. desde==hasta
+    # es el caso degenerado (bin puntual, ver ese endpoint): matchea por
+    # igualdad exacta en vez de rango.
+    def _en_rango(v):
+        if v is None:
+            return False
+        if desde is None:
+            return v < hasta
+        if hasta is None:
+            return v >= desde
+        if desde == hasta:
+            return v == desde
+        return desde <= v < hasta
 
-        result = [dict(r) for r in rows if _en_rango(r["precio_kg"])]
-        result.sort(key=lambda r: r["precio_kg"])
-        return result
-    finally:
-        conn.close()
+    result = [dict(r) for r in rows if _en_rango(r["precio_kg"])]
+    result.sort(key=lambda r: r["precio_kg"])
+    return result
 
 
 @app.get("/api/dashboard/precio_kg_distribucion/cliente_detalle")
@@ -2939,47 +3532,43 @@ def dashboard_precio_kg_distribucion_cliente_detalle(
     if not _tiene_precios(user):
         return []
     meses = max(0, min(meses, 600))
-    conn = get_db()
-    try:
-        params: list = [codigo]
-        filtro_fecha = ""
-        if meses:
-            # Exige precio actualizado Y pieza realmente producida en la misma
-            # ventana -- ver el docstring de dashboard_precio_kg_distribucion.
-            filtro_fecha = ("AND ppr.fechaprecio >= date('now', ? || ' months')"
-                             " AND pup.ultima_produccion >= date('now', ? || ' months')")
-            params.append(f"-{meses}")
-            params.append(f"-{meses}")
-        filtro_material = ""
-        if material:
-            filtro_material = 'AND np."códdeagregados" = ?'
-            params.append(material)
+    # Access directo: mismo patrón que .../detalle.
+    params: list = [codigo]
+    filtro_fecha = ""
+    if meses:
+        # Exige precio actualizado Y pieza realmente producida en la misma
+        # ventana -- ver el docstring de dashboard_precio_kg_distribucion.
+        filtro_fecha = ("AND ppr.fechaprecio >= DateAdd('m', ?, DateValue(Now()))"
+                         " AND pup.ultima_produccion >= DateAdd('m', ?, DateValue(Now()))")
+        params.append(-meses)
+        params.append(-meses)
+    filtro_material = ""
+    if material:
+        filtro_material = "AND np.CódDeAgregados = ?"
+        params.append(material)
 
-        rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + _CTE_PIEZAS_ULTIMA_PRODUCCION + f"""
-            SELECT np.id AS pieza_id, np.nombrepieza,
-                   np."códigopiezapuestoporcliente" AS codigo_pieza,
-                   pz.peso_promedio                  AS peso_kg,
-                   ppr.precio                         AS precio_tarifa,
-                   ppr.es_por_kg,
-                   CASE WHEN ppr.es_por_kg THEN ppr.precio
-                        ELSE ppr.precio / NULLIF(pz.peso_promedio, 0) END AS precio_kg,
-                   ppr.fechaprecio,
-                   pup.ultima_produccion
-            FROM NombreDePiezas np
-            JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-            LEFT JOIN piezas_peso pz ON pz.pieza_id = np.id
-            LEFT JOIN piezas_ultima_produccion pup ON pup.pieza_id = np.id
-            WHERE np."códcliente" = ?
-              AND (ppr.es_por_kg OR pz.peso_promedio IS NOT NULL)
-              {filtro_fecha}
-              {filtro_material}
-        """, params).fetchall()
+    rows = access_directo.ejecutar(f"""
+        SELECT np.ID AS pieza_id, np.NombrePieza AS nombrepieza,
+               np.CódigoPiezaPuestoPorCliente AS codigo_pieza,
+               pz.peso_promedio AS peso_kg,
+               ppr.precio AS precio_tarifa,
+               ppr.es_por_kg,
+               IIF(ppr.es_por_kg, ppr.precio, ppr.precio / pz.peso_promedio) AS precio_kg,
+               ppr.fechaprecio,
+               pup.ultima_produccion
+        FROM ((NombreDePiezas np
+            INNER JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID)
+            LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+            LEFT JOIN {_piezas_ultima_produccion_access()} pup ON pup.pieza_id = np.ID
+        WHERE np.CódCliente = ?
+          AND (ppr.es_por_kg OR pz.peso_promedio IS NOT NULL)
+          {filtro_fecha}
+          {filtro_material}
+    """, params)
 
-        result = [dict(r) for r in rows if r["precio_kg"] and r["precio_kg"] > 0]
-        result.sort(key=lambda r: r["precio_kg"], reverse=True)
-        return result
-    finally:
-        conn.close()
+    result = [dict(r) for r in rows if r["precio_kg"] and r["precio_kg"] > 0]
+    result.sort(key=lambda r: r["precio_kg"], reverse=True)
+    return result
 
 
 # IPC Nacional (INDEC, base dic-2016) vía la API pública de series de tiempo
@@ -3067,70 +3656,74 @@ def dashboard_ultima_actividad(user: Optional[dict] = Depends(_get_auth_user_opt
     momento de cada colada -- Access no guarda ese historial, así que ningún
     reporte de este archivo puede reconstruirlo). pesos_total se redacta sin
     el permiso 'precios', igual que el resto de los campos "pesos_*"/"precio_*"."""
-    conn = get_db()
-    try:
-        totales_sql = """
-            SUM(COALESCE(t.cantidadproducida, 0)) AS cantidad_total,
-            SUM(COALESCE(t.cantidadproducida, 0) * COALESCE(
-                CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END, 0)) AS kg_total,
-            SUM(COALESCE(t.cantidadproducida, 0) * COALESCE(
-                CASE WHEN ppr.es_por_kg
-                     THEN ppr.precio * (CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END)
-                     ELSE ppr.precio END, 0)) AS pesos_total
-        """
-        clientes = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + f"""
-            SELECT p."códigocliente" AS codigo,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) AS nombre,
-                   MAX(fpf.fecha) AS ultima_produccion,
-                   {totales_sql}
-            FROM Pedidos p
-            JOIN ItemDetallePedido idp    ON idp.idpedido = p.idpedido
-            JOIN Trabajos t               ON t.iditempedido = idp.iditempedido
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf  ON fpf."códfundición" = t."códfundición"
-            JOIN Clientes c               ON c."códigocliente" = p."códigocliente"
-            LEFT JOIN NombreDePiezas np   ON np.id = idp.idpieza
-            LEFT JOIN PesosDePiezas pp    ON pp.códpieza = t.idpesopieza
-            LEFT JOIN piezas_peso pz      ON pz.pieza_id = np.id
-            LEFT JOIN piezas_precio ppr   ON ppr.pieza_id = np.id
-            WHERE fpf.fecha IS NOT NULL
-            GROUP BY p."códigocliente"
-        """).fetchall()
+    # Access directo: mismo criterio (IIF en vez de CASE WHEN/COALESCE
+    # anidado, subconsulta MIN(fecha) por fundición inline en vez de un JOIN
+    # a una tabla quoteada). GROUP BY va por las columnas crudas detrás de
+    # cada IIF (NombreFantasía/NombreCliente, CódigoModelo/NombreModelo) en
+    # vez del alias -- mismo motivo que el ORDER BY de sin_peso: Jet/ACE no
+    # resuelve un alias ahí y lo termina tratando como parámetro fantasma.
+    _PESO_EFECTIVO_ACCESS = "IIF(pp.PesoPieza > 0, pp.PesoPieza, pz.peso_promedio)"
+    _PRECIO_EFECTIVO_ACCESS = f"IIF(ppr.es_por_kg, ppr.precio * ({_PESO_EFECTIVO_ACCESS}), ppr.precio)"
+    totales_sql = f"""
+        SUM(IIF(t.cantidadproducida IS NULL, 0, t.cantidadproducida)) AS cantidad_total,
+        SUM(IIF(t.cantidadproducida IS NULL, 0, t.cantidadproducida) * IIF({_PESO_EFECTIVO_ACCESS} IS NULL, 0, {_PESO_EFECTIVO_ACCESS})) AS kg_total,
+        SUM(IIF(t.cantidadproducida IS NULL, 0, t.cantidadproducida) * IIF({_PRECIO_EFECTIVO_ACCESS} IS NULL, 0, {_PRECIO_EFECTIVO_ACCESS})) AS pesos_total
+    """
+    _FPF_MIN_ACCESS = "(SELECT CódFundición, Min(Fecha) AS fecha FROM FundiciónPorFecha GROUP BY CódFundición)"
 
-        modelos = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + f"""
-            SELECT m.códigomodelo AS codigo, m.nombremodelo AS nombre,
-                   MAX(fpf.fecha) AS ultima_produccion,
-                   {totales_sql}
-            FROM Modelos m
-            JOIN PiezasPorModelo pm       ON pm.códmodelo = m.códigomodelo
-            JOIN ItemDetallePedido idp    ON idp.idpieza = pm.códpieza
-            JOIN Trabajos t               ON t.iditempedido = idp.iditempedido
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf  ON fpf."códfundición" = t."códfundición"
-            LEFT JOIN NombreDePiezas np   ON np.id = idp.idpieza
-            LEFT JOIN PesosDePiezas pp    ON pp.códpieza = t.idpesopieza
-            LEFT JOIN piezas_peso pz      ON pz.pieza_id = np.id
-            LEFT JOIN piezas_precio ppr   ON ppr.pieza_id = np.id
-            WHERE fpf.fecha IS NOT NULL
-            GROUP BY m.códigomodelo
-        """).fetchall()
+    clientes = access_directo.ejecutar(f"""
+        SELECT p.CódigoCliente AS codigo,
+               IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) AS nombre,
+               Max(fpf.fecha) AS ultima_produccion,
+               {totales_sql}
+        FROM ((((((( Pedidos p
+            INNER JOIN ItemDetallePedido idp ON idp.idpedido = p.idpedido)
+            INNER JOIN Trabajos t ON t.iditempedido = idp.iditempedido)
+            INNER JOIN {_FPF_MIN_ACCESS} fpf ON fpf.CódFundición = t.CódFundición)
+            INNER JOIN Clientes c ON c.CódigoCliente = p.CódigoCliente)
+            LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+            LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.idpesopieza)
+            LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+            LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+        WHERE fpf.fecha IS NOT NULL
+        GROUP BY p.CódigoCliente, c.NombreFantasía, c.NombreCliente
+    """)
 
-        result = {
-            "clientes": [dict(r) for r in clientes],
-            "modelos": [dict(r) for r in modelos],
-        }
-        if not _tiene_precios(user):
-            _redactar_precios(result)
-        return result
-    finally:
-        conn.close()
+    modelos = access_directo.ejecutar(f"""
+        SELECT m.CódigoModelo AS codigo, m.NombreModelo AS nombre,
+               Max(fpf.fecha) AS ultima_produccion,
+               {totales_sql}
+        FROM ((((((( Modelos m
+            INNER JOIN PiezasPorModelo pm ON pm.CódModelo = m.CódigoModelo)
+            INNER JOIN ItemDetallePedido idp ON idp.idpieza = pm.CódPieza)
+            INNER JOIN Trabajos t ON t.iditempedido = idp.iditempedido)
+            INNER JOIN {_FPF_MIN_ACCESS} fpf ON fpf.CódFundición = t.CódFundición)
+            LEFT JOIN NombreDePiezas np ON np.ID = idp.idpieza)
+            LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.idpesopieza)
+            LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID)
+            LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+        WHERE fpf.fecha IS NOT NULL
+        GROUP BY m.CódigoModelo, m.NombreModelo
+    """)
+
+    result = {
+        "clientes": [dict(r) for r in clientes],
+        "modelos": [dict(r) for r in modelos],
+    }
+    if not _tiene_precios(user):
+        _redactar_precios(result)
+    return result
 
 
 @app.post("/api/piezas/{pieza_id}/probeta_traccion")
-def toggle_probeta_traccion(pieza_id: int, activar: bool = True):
-    """Activa o desactiva el flag pide_probeta_traccion para una pieza."""
+def toggle_probeta_traccion(
+    pieza_id: int, activar: bool = True, user: dict = Depends(_require_probeta_editar)
+):
+    """Activa o desactiva el flag pide_probeta_traccion para una pieza.
+    Mixto (Fase 1): la pieza existe en Access, _piezas_config es propia."""
+    row = access_directo.ejecutar("SELECT id FROM NombreDePiezas WHERE id = ?", [pieza_id])
     conn = get_db()
     try:
-        # Verificar que la pieza existe
-        row = conn.execute("SELECT id FROM NombreDePiezas WHERE id = ?", (pieza_id,)).fetchone()
         if not row:
             raise HTTPException(404, f"Pieza {pieza_id} no encontrada")
         conn.execute("""
@@ -3146,69 +3739,79 @@ def toggle_probeta_traccion(pieza_id: int, activar: bool = True):
 
 @app.get("/api/alertas/probeta_traccion")
 def alertas_probeta_traccion(meses: int = 6):
-    """Devuelve OTs activas (no entregadas) de piezas con pide_probeta_traccion=1, dentro del período."""
+    """Devuelve OTs activas (no entregadas) de piezas con pide_probeta_traccion=1, dentro del período.
+    Mixto (Fase 1): _piezas_config es propia (sin equivalente en Access),
+    así que no se puede cruzar con un solo JOIN -- primero se trae de
+    SQLite la lista (chica) de pieza_id marcadas, después se filtra Access
+    por esos ids."""
     meses = max(1, min(meses, 60))
     conn = get_db()
     try:
-        est = _est_map(conn)
-        rows = conn.execute("""
-            SELECT
-                np.id AS pieza_id,
-                np.nombrepieza,
-                np.códigopiezapuestoporcliente AS codigo_pieza,
-                COALESCE(c.nombrefantasía, c.nombrecliente) AS cliente_nombre,
-                t.iditemtrabajo AS ot_id,
-                t.estadotrabajo AS ot_estado,
-                t.cantidad,
-                t.cantidadaprobada,
-                date(idp.fechadeentrega) AS fecha_entrega,
-                t.códmaterial AS material_id,
-                t.códdeagregados AS material_agregados,
-                COALESCE(m1.norma, tm.sobrenombrematerial) AS material_norma
-            FROM _piezas_config pc
-            JOIN NombreDePiezas np ON np.id = pc.pieza_id
-            JOIN Clientes c ON c.códigocliente = np.códcliente
-            JOIN ItemDetallePedido idp ON idp.idpieza = np.id
-            JOIN Pedidos p ON p.idpedido = idp.idpedido
-            JOIN Trabajos t ON t.iditempedido = idp.iditempedido
-            LEFT JOIN Materiales m1 ON m1."especificaciónmaterial" = t.códmaterial
-            LEFT JOIN TiposMaterial tm ON tm.códmaterial = CAST(t.códdeagregados AS TEXT)
-            WHERE pc.pide_probeta_traccion = 1
-              AND upper(p.estadopedido) NOT IN ('K','D')
-              AND upper(idp.estadoitem) NOT IN ('K','D')
-              AND COALESCE(t.cantidadentregada, 0) = 0
-              AND COALESCE(t.cantidadfundida, 0) = 0
-              AND (date(idp.fechadeentrega) IS NULL
-                   OR date(idp.fechadeentrega) >= date('now', ? || ' months'))
-            ORDER BY fecha_entrega ASC, np.nombrepieza ASC
-        """, (f"-{meses}",)).fetchall()
-        result = []
-        for r in rows:
-            d = dict(r)
-            code = d.get("ot_estado") or ""
-            d["ot_estado"] = est.get(code, code) if code else None
-            result.append(d)
-        return result
+        pieza_ids = [r["pieza_id"] for r in conn.execute(
+            "SELECT pieza_id FROM _piezas_config WHERE pide_probeta_traccion = 1"
+        ).fetchall()]
     finally:
         conn.close()
+    if not pieza_ids:
+        return []
+
+    est = _est_map(None)
+    ph = ",".join("?" * len(pieza_ids))
+    rows = access_directo.ejecutar(f"""
+        SELECT
+            np.id AS pieza_id,
+            np.nombrepieza,
+            np.códigopiezapuestoporcliente AS codigo_pieza,
+            IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre,
+            t.iditemtrabajo AS ot_id,
+            t.estadotrabajo AS ot_estado,
+            t.cantidad,
+            t.cantidadaprobada,
+            Format(idp.fechadeentrega, 'yyyy-mm-dd') AS fecha_entrega,
+            t.códmaterial AS material_id,
+            t.códdeagregados AS material_agregados,
+            IIF(m1.norma IS NULL, tm.sobrenombrematerial, m1.norma) AS material_norma
+        FROM (((((NombreDePiezas np
+            INNER JOIN Clientes c ON c.códigocliente = np.códcliente)
+            INNER JOIN ItemDetallePedido idp ON idp.idpieza = np.id)
+            INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+            INNER JOIN Trabajos t ON t.iditempedido = idp.iditempedido)
+            LEFT JOIN Materiales m1 ON CStr(m1.especificaciónmaterial) = t.códmaterial)
+            LEFT JOIN TiposMaterial tm ON tm.códmaterial = CStr(t.códdeagregados)
+        WHERE np.id IN ({ph})
+          AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
+          AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
+          AND (t.cantidadentregada IS NULL OR t.cantidadentregada = 0)
+          AND (t.cantidadfundida IS NULL OR t.cantidadfundida = 0)
+          AND (idp.fechadeentrega IS NULL
+               OR idp.fechadeentrega >= DateAdd('m', ?, Now()))
+        ORDER BY idp.fechadeentrega ASC, np.nombrepieza ASC
+    """, pieza_ids + [-meses])
+    result = []
+    for d in rows:
+        if d.get("fecha_entrega") == "":
+            d["fecha_entrega"] = None  # Format(NULL,...) en Jet da '', no NULL
+        code = d.get("ot_estado") or ""
+        d["ot_estado"] = est.get(code, code) if code else None
+        result.append(d)
+    return result
 
 
 @app.post("/api/clientes/{codigo}/probeta_traccion")
-def toggle_probeta_traccion_cliente(codigo: str, activar: bool = True):
-    """Activa o desactiva pide_probeta_traccion en TODAS las piezas de un cliente."""
+def toggle_probeta_traccion_cliente(
+    codigo: str, activar: bool = True, user: dict = Depends(_require_probeta_editar)
+):
+    """Activa o desactiva pide_probeta_traccion en TODAS las piezas de un cliente.
+    Mixto (Fase 1): cliente/piezas existen en Access, _piezas_config es propia."""
+    cl = access_directo.ejecutar("SELECT códigocliente FROM Clientes WHERE códigocliente = ?", [codigo])
+    if not cl:
+        raise HTTPException(404, f"Cliente '{codigo}' no encontrado")
+    pieza_ids = access_directo.ejecutar("SELECT id FROM NombreDePiezas WHERE códcliente = ?", [codigo])
+    if not pieza_ids:
+        return {"cliente_id": codigo, "piezas_actualizadas": 0, "pide_probeta_traccion": activar}
+    valor = 1 if activar else 0
     conn = get_db()
     try:
-        cl = conn.execute(
-            "SELECT códigocliente FROM Clientes WHERE códigocliente = ?", (codigo,)
-        ).fetchone()
-        if not cl:
-            raise HTTPException(404, f"Cliente '{codigo}' no encontrado")
-        pieza_ids = conn.execute(
-            "SELECT id FROM NombreDePiezas WHERE códcliente = ?", (codigo,)
-        ).fetchall()
-        if not pieza_ids:
-            return {"cliente_id": codigo, "piezas_actualizadas": 0, "pide_probeta_traccion": activar}
-        valor = 1 if activar else 0
         conn.executemany("""
             INSERT INTO _piezas_config (pieza_id, pide_probeta_traccion)
             VALUES (?, ?)
@@ -3222,21 +3825,40 @@ def toggle_probeta_traccion_cliente(codigo: str, activar: bool = True):
 
 @app.get("/api/piezas_config")
 def get_piezas_config():
-    """Lista todas las piezas con configuración especial."""
+    """Lista todas las piezas con configuración especial.
+    Mixto (Fase 1): _piezas_config es propia, se resuelve el nombre/cliente
+    contra Access aparte en vez de un solo JOIN."""
     conn = get_db()
     try:
-        rows = conn.execute("""
-            SELECT pc.pieza_id, np.nombrepieza,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) AS cliente_nombre,
-                   pc.pide_probeta_traccion
-            FROM _piezas_config pc
-            JOIN NombreDePiezas np ON np.id = pc.pieza_id
-            JOIN Clientes c ON c.códigocliente = np.códcliente
-            ORDER BY np.nombrepieza
-        """).fetchall()
-        return [dict(r) for r in rows]
+        pc_rows = conn.execute(
+            "SELECT pieza_id, pide_probeta_traccion FROM _piezas_config"
+        ).fetchall()
     finally:
         conn.close()
+    if not pc_rows:
+        return []
+    pieza_ids = [r["pieza_id"] for r in pc_rows]
+    ph = ",".join("?" * len(pieza_ids))
+    piezas = access_directo.ejecutar(f"""
+        SELECT np.id, np.nombrepieza,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre
+        FROM NombreDePiezas np INNER JOIN Clientes c ON c.códigocliente = np.códcliente
+        WHERE np.id IN ({ph})
+    """, pieza_ids)
+    por_id = {p["id"]: p for p in piezas}
+    result = []
+    for r in pc_rows:
+        p = por_id.get(r["pieza_id"])
+        if not p:
+            continue
+        result.append({
+            "pieza_id": r["pieza_id"],
+            "nombrepieza": p["nombrepieza"],
+            "cliente_nombre": p["cliente_nombre"],
+            "pide_probeta_traccion": r["pide_probeta_traccion"],
+        })
+    result.sort(key=lambda d: d["nombrepieza"] or "")
+    return result
 
 
 @app.get("/api/kiosk/config")
@@ -3281,14 +3903,18 @@ _PRECIO_EFECTIVO_PESOESTABLECIDO = """
 # exacto contra Access: para enero 2026 esto cierra 4125,2 -> 4898,0 kg
 # (coincide al decimal con KgEntre del reporte). Requiere PesosDePiezas
 # (alias pp) y NombreDePiezas (alias np) ya unidos en el FROM.
-_PESO_EFECTIVO_ADTR = """
-    CASE WHEN np.nombrepieza LIKE '%(AD)' THEN pp.pesopieza * 2
-         WHEN np.nombrepieza LIKE '%(TR)' THEN pp.pesopieza * 3
-         ELSE pp.pesopieza END
+_PESO_EFECTIVO_ADTR_ACCESS = """
+    IIF(np.nombrepieza LIKE '%(AD)', pp.pesopieza * 2,
+        IIF(np.nombrepieza LIKE '%(TR)', pp.pesopieza * 3, pp.pesopieza))
 """
 
 
-def _calc_tendencia_anual(conn: sqlite3.Connection, año_desde: int, año_hasta: int,
+_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS = """
+    IIF(ppr.es_por_kg, IIF(np.pesoestablecido > 0, ppr.precio * np.pesoestablecido, NULL), ppr.precio)
+"""
+
+
+def _calc_tendencia_anual(año_desde: int, año_hasta: int,
                            modo: str = "pedido") -> list[dict]:
     # Delivery trend via Pedidos.fechapedido (fechacargaot is NULL on ~85% of rows).
     # Sin "AND t.cantidadentregada > 0" -- ese filtro se usaba antes de que este
@@ -3306,71 +3932,108 @@ def _calc_tendencia_anual(conn: sqlite3.Connection, año_desde: int, año_hasta:
     # años distintos según el modo -- confirmado con el usuario: las CANTIDADES
     # totales tienen que coincidir entre los dos modos (mismo dataset, solo
     # cambia el agrupamiento), y eso se verifica en _verificar_totales_tendencia.
-    fecha_col = "fpf.fecha" if modo == "colada" else "p.fechapedido"
-    join_colada = 'JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición\n        ' if modo == "colada" else ""
-    # kg_* usa el peso real de producción (PesosDePiezas.pesopieza con el
-    # multiplicador (AD)/(TR), ver _PESO_EFECTIVO_ADTR) -- mismo criterio
-    # validado contra Access, exacto al decimal, en kpis_dashboard/
-    # evolucion_mensual. NO np.pesoestablecido: ese campo está vacío o
-    # desactualizado para una fracción grande de piezas (confirmado: ~60% de
-    # las unidades entregadas de enero 2026 quedaban sin peso y por lo tanto
-    # sin sumar, subestimando el kg a la mitad). pesos_* (precio en $) sigue
-    # con pesoestablecido a propósito -- es un peso "de tarifario" para el
-    # precio, no el peso físico real de lo producido, son dos preguntas
-    # distintas que comparten fila.
-    trend_rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + f"""
-        SELECT strftime('%Y', {fecha_col}) as año,
-               COALESCE(SUM(t.cantidadentregada), 0) as entregadas,
-               COALESCE(SUM(t.cantidadrechazada), 0) as rechazadas,
-               COALESCE(SUM(t.cantidadproducida), 0) as producidas,
-               ROUND(SUM(t.cantidadentregada * ({_PESO_EFECTIVO_ADTR})), 1) as kg_entregadas,
-               ROUND(SUM(t.cantidadrechazada * ({_PESO_EFECTIVO_ADTR}) * (CASE WHEN LOWER(sri.descripción)='cantidad mal anotada' THEN 0 ELSE 1 END)), 1) as kg_rechazadas,
-               ROUND(SUM(t.cantidadproducida * ({_PESO_EFECTIVO_ADTR})), 1) as kg_producidas,
-               ROUND(SUM(t.cantidadentregada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) as pesos_entregadas,
-               ROUND(SUM(t.cantidadrechazada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) as pesos_rechazadas,
-               ROUND(SUM(t.cantidadproducida * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) as pesos_producidas
-        FROM Trabajos t
-        JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-        JOIN Pedidos p ON idp.idpedido = p.idpedido
-        {join_colada}LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id
-        LEFT JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza
-        LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-        LEFT JOIN "SoluciónRechazoInterno" sri ON sri.iditemtrabajo = t.iditemtrabajo
-        WHERE {fecha_col} >= ? AND {fecha_col} < ?
-        GROUP BY año ORDER BY año
-    """, (f"{año_desde}-01-01", f"{año_hasta + 1}-01-01")).fetchall()
+    if modo == "colada":
+        # Access directo -- igual estructura que el modo "pedido" (ver más abajo),
+        # pero agrupado por la fecha real de colada (FundiciónPorFecha.Fecha) en
+        # vez de Pedidos.FechaPedido, vía un join extra Trabajos->FundiciónPorFecha.
+        # CódFundición es TEXT con padding de ceros inconsistente entre las dos
+        # tablas (ej. '1822' vs '001822' para la misma colada, confirmado) --
+        # comparar como texto plano pierde filas en silencio. Format(..., "000000")
+        # normaliza sin el costo de CLng() (que cuelga al sidecar: nested-loop sin
+        # índice usable contra las 73k filas de Trabajos; Format() resuelve lo
+        # mismo en <1s, confirmado).
+        trend_rows = access_directo.ejecutar(f"""
+            SELECT Year(fpf.fecha) AS anio,
+                   Sum(t.CantidadEntregada) AS entregadas,
+                   Sum(t.CantidadRechazada) AS rechazadas,
+                   Sum(t.CantidadProducida) AS producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PESO_EFECTIVO_ADTR_ACCESS}) * (IIF(LCase(sri.Descripción)='cantidad mal anotada', 0, 1))), 1) AS kg_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_producidas
+            FROM (((((( Trabajos t
+                INNER JOIN ItemDetallePedido idp ON t.IdItemPedido = idp.IdItemPedido)
+                INNER JOIN Pedidos p ON idp.IdPedido = p.IdPedido)
+                INNER JOIN (SELECT Format(CódFundición, "000000") AS cf, Min(Fecha) AS fecha FROM FundiciónPorFecha GROUP BY Format(CódFundición, "000000")) fpf ON fpf.cf = Format(t.CódFundición, "000000"))
+                LEFT JOIN NombreDePiezas np ON idp.IdPieza = np.ID)
+                LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.IdPesoPieza)
+                LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID)
+                LEFT JOIN SoluciónRechazoInterno sri ON sri.IdItemTrabajo = t.IdItemTrabajo
+            WHERE fpf.fecha >= ? AND fpf.fecha < ?
+            GROUP BY Year(fpf.fecha)
+            ORDER BY Year(fpf.fecha)
+        """, [f"{año_desde}-01-01", f"{año_hasta + 1}-01-01"])
+        for r in trend_rows:
+            r["año"] = str(r.pop("anio"))
+    else:
+        # modo "pedido" (default): Access directo -- ver _PESO_EFECTIVO_ADTR_ACCESS/
+        # _PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS. Validado contra el espejo SQLite:
+        # entregadas/rechazadas/producidas exactas a la unidad, pesos_* exactos al
+        # centavo salvo ruido de punto flotante por orden de suma (irrelevante,
+        # ~2 en 1.4 mil millones). La única diferencia real encontrada fue un
+        # puñado de PesosDePiezas que el espejo tenía sin peso todavía y Access
+        # ya tiene cargado -- drift esperado, Access manda (igual criterio que
+        # el resto de los endpoints ya convertidos).
+        trend_rows = access_directo.ejecutar(f"""
+            SELECT Year(p.FechaPedido) AS anio,
+                   Sum(t.CantidadEntregada) AS entregadas,
+                   Sum(t.CantidadRechazada) AS rechazadas,
+                   Sum(t.CantidadProducida) AS producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PESO_EFECTIVO_ADTR_ACCESS}) * (IIF(LCase(sri.Descripción)='cantidad mal anotada', 0, 1))), 1) AS kg_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_producidas
+            FROM (((((Trabajos t
+                INNER JOIN ItemDetallePedido idp ON t.IdItemPedido = idp.IdItemPedido)
+                INNER JOIN Pedidos p ON idp.IdPedido = p.IdPedido)
+                LEFT JOIN NombreDePiezas np ON idp.IdPieza = np.ID)
+                LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.IdPesoPieza)
+                LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID)
+                LEFT JOIN SoluciónRechazoInterno sri ON sri.IdItemTrabajo = t.IdItemTrabajo
+            WHERE p.FechaPedido >= ? AND p.FechaPedido < ?
+            GROUP BY Year(p.FechaPedido)
+            ORDER BY Year(p.FechaPedido)
+        """, [f"{año_desde}-01-01", f"{año_hasta + 1}-01-01"])
+        for r in trend_rows:
+            r["año"] = str(r.pop("anio"))
 
-    # Returns by year (kg vía PesosDePiezas directo -- ItemDevolución.códpieza
-    # ya apunta a un PesosDePiezas puntual, no hace falta pasar por np).
-    dev_rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + f"""
-        SELECT CAST(id.año AS TEXT) as año,
-               COALESCE(SUM(id."cantidaddevolución"), 0) as devueltas,
-               ROUND(SUM(id."cantidaddevolución" * ({_PESO_EFECTIVO_ADTR})), 1) as kg_devueltas,
-               ROUND(SUM(id."cantidaddevolución" * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) as pesos_devueltas
-        FROM "ItemDevolución" id
-        JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza
-        JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
-        LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-        WHERE id.año >= ? AND id.año <= ?
-        GROUP BY id.año ORDER BY id.año
-    """, (año_desde, año_hasta)).fetchall()
-    dev_map = {r["año"]: dict(r) for r in dev_rows}
+    # Devueltas por año (ItemDevolución.Año, siempre Access directo -- no
+    # depende de fecha_modo, es el mismo dato para los dos modos).
+    dev_rows = access_directo.ejecutar(f"""
+        SELECT id.Año AS anio,
+               Sum(id.CantidadDevolución) AS devueltas,
+               Round(Sum(id.CantidadDevolución * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_devueltas,
+               Round(Sum(id.CantidadDevolución * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_devueltas
+        FROM ((ItemDevolución id
+            INNER JOIN PesosDePiezas pp ON id.CódPieza = pp.CódPieza)
+            INNER JOIN NombreDePiezas np ON pp.NombreDePiezasId_ = np.ID)
+            LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+        WHERE id.Año >= ? AND id.Año <= ?
+        GROUP BY id.Año
+        ORDER BY id.Año
+    """, [año_desde, año_hasta])
+    dev_map = {str(r["anio"]): r for r in dev_rows}
 
     tendencia = []
     for r in trend_rows:
         dv = dev_map.get(r["año"], {})
-        entregadas = r["entregadas"]
-        devueltas = dv.get("devueltas", 0)
+        entregadas = r["entregadas"] or 0
+        devueltas = dv.get("devueltas") or 0
         kg_entregadas = r["kg_entregadas"] or 0.0
-        kg_devueltas = dv.get("kg_devueltas", 0.0)
+        kg_devueltas = dv.get("kg_devueltas") or 0.0
         pesos_entregadas = r["pesos_entregadas"] or 0.0
-        pesos_devueltas = dv.get("pesos_devueltas", 0.0)
+        pesos_devueltas = dv.get("pesos_devueltas") or 0.0
         producidas = r["producidas"] or 0
         kg_producidas = r["kg_producidas"] or 0.0
+        rechazadas = r["rechazadas"] or 0
         tendencia.append({
             "año": r["año"],
             "entregadas": entregadas,
-            "rechazadas": r["rechazadas"],
+            "rechazadas": rechazadas,
             "producidas": producidas,
             "devueltas": devueltas,
             "neta": entregadas - devueltas,
@@ -3389,58 +4052,88 @@ def _calc_tendencia_anual(conn: sqlite3.Connection, año_desde: int, año_hasta:
             # (confirmado contra los datos reales: 94% de coincidencia exacta,
             # mucho más consistente que entregada+rechazada, que solo coincide
             # 86% porque entregada va atrasada respecto de lo ya aprobado).
-            "pct_rechazo": round(r["rechazadas"] / producidas * 100, 2) if producidas else 0,
+            "pct_rechazo": round(rechazadas / producidas * 100, 2) if producidas else 0,
             "pct_rechazo_kg": round((r["kg_rechazadas"] or 0.0) / kg_producidas * 100, 2) if kg_producidas else 0,
         })
     return tendencia
 
 
-def _calc_tendencia_mensual(conn: sqlite3.Connection, año_desde: int, año_hasta: int,
+def _calc_tendencia_mensual(año_desde: int, año_hasta: int,
                              modo: str = "pedido") -> list[dict]:
     # Sin "AND t.cantidadentregada > 0" -- mismo motivo que en _calc_tendencia_anual.
-    # modo "pedido"/"colada": ver comentario en _calc_tendencia_anual.
-    fecha_col = "fpf.fecha" if modo == "colada" else "p.fechapedido"
-    join_colada = 'JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición\n        ' if modo == "colada" else ""
-    rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + f"""
-        SELECT strftime('%Y', {fecha_col}) AS año,
-               CAST(strftime('%m', {fecha_col}) AS INTEGER) AS mes,
-               COALESCE(SUM(t.cantidadentregada), 0) AS entregadas,
-               COALESCE(SUM(t.cantidadrechazada), 0) AS rechazadas,
-               COALESCE(SUM(t.cantidadproducida), 0) AS producidas,
-               ROUND(SUM(t.cantidadentregada * ({_PESO_EFECTIVO_ADTR})), 1) AS kg_entregadas,
-               ROUND(SUM(t.cantidadrechazada * ({_PESO_EFECTIVO_ADTR}) * (CASE WHEN LOWER(sri.descripción)='cantidad mal anotada' THEN 0 ELSE 1 END)), 1) AS kg_rechazadas,
-               ROUND(SUM(t.cantidadproducida * ({_PESO_EFECTIVO_ADTR})), 1) AS kg_producidas,
-               ROUND(SUM(t.cantidadentregada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) AS pesos_entregadas,
-               ROUND(SUM(t.cantidadrechazada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) AS pesos_rechazadas,
-               ROUND(SUM(t.cantidadproducida * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) AS pesos_producidas
-        FROM Trabajos t
-        JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-        JOIN Pedidos p ON idp.idpedido = p.idpedido
-        {join_colada}LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id
-        LEFT JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza
-        LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-        LEFT JOIN "SoluciónRechazoInterno" sri ON sri.iditemtrabajo = t.iditemtrabajo
-        WHERE {fecha_col} >= ? AND {fecha_col} < ?
-        GROUP BY año, mes ORDER BY año, mes
-    """, (f"{año_desde}-01-01", f"{año_hasta + 1}-01-01")).fetchall()
+    # modo "pedido"/"colada": los dos van por Access directo (ver comentario en
+    # _calc_tendencia_anual).
+    if modo == "colada":
+        # Access directo -- misma normalización de padding de CódFundición que
+        # en _calc_tendencia_anual (Format(..., "000000") en vez de CLng(), ver
+        # comentario ahí).
+        rows = access_directo.ejecutar(f"""
+            SELECT Year(fpf.fecha) AS anio, Month(fpf.fecha) AS mes,
+                   Sum(t.CantidadEntregada) AS entregadas,
+                   Sum(t.CantidadRechazada) AS rechazadas,
+                   Sum(t.CantidadProducida) AS producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PESO_EFECTIVO_ADTR_ACCESS}) * (IIF(LCase(sri.Descripción)='cantidad mal anotada', 0, 1))), 1) AS kg_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_producidas
+            FROM (((((( Trabajos t
+                INNER JOIN ItemDetallePedido idp ON t.IdItemPedido = idp.IdItemPedido)
+                INNER JOIN Pedidos p ON idp.IdPedido = p.IdPedido)
+                INNER JOIN (SELECT Format(CódFundición, "000000") AS cf, Min(Fecha) AS fecha FROM FundiciónPorFecha GROUP BY Format(CódFundición, "000000")) fpf ON fpf.cf = Format(t.CódFundición, "000000"))
+                LEFT JOIN NombreDePiezas np ON idp.IdPieza = np.ID)
+                LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.IdPesoPieza)
+                LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID)
+                LEFT JOIN SoluciónRechazoInterno sri ON sri.IdItemTrabajo = t.IdItemTrabajo
+            WHERE fpf.fecha >= ? AND fpf.fecha < ?
+            GROUP BY Year(fpf.fecha), Month(fpf.fecha)
+            ORDER BY Year(fpf.fecha), Month(fpf.fecha)
+        """, [f"{año_desde}-01-01", f"{año_hasta + 1}-01-01"])
+        for r in rows:
+            r["año"] = str(r.pop("anio"))
+    else:
+        # Access directo -- misma traducción que en _calc_tendencia_anual.
+        rows = access_directo.ejecutar(f"""
+            SELECT Year(p.FechaPedido) AS anio, Month(p.FechaPedido) AS mes,
+                   Sum(t.CantidadEntregada) AS entregadas,
+                   Sum(t.CantidadRechazada) AS rechazadas,
+                   Sum(t.CantidadProducida) AS producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PESO_EFECTIVO_ADTR_ACCESS}) * (IIF(LCase(sri.Descripción)='cantidad mal anotada', 0, 1))), 1) AS kg_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_producidas,
+                   Round(Sum(t.CantidadEntregada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_entregadas,
+                   Round(Sum(t.CantidadRechazada * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_rechazadas,
+                   Round(Sum(t.CantidadProducida * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_producidas
+            FROM (((((Trabajos t
+                INNER JOIN ItemDetallePedido idp ON t.IdItemPedido = idp.IdItemPedido)
+                INNER JOIN Pedidos p ON idp.IdPedido = p.IdPedido)
+                LEFT JOIN NombreDePiezas np ON idp.IdPieza = np.ID)
+                LEFT JOIN PesosDePiezas pp ON pp.CódPieza = t.IdPesoPieza)
+                LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID)
+                LEFT JOIN SoluciónRechazoInterno sri ON sri.IdItemTrabajo = t.IdItemTrabajo
+            WHERE p.FechaPedido >= ? AND p.FechaPedido < ?
+            GROUP BY Year(p.FechaPedido), Month(p.FechaPedido)
+            ORDER BY Year(p.FechaPedido), Month(p.FechaPedido)
+        """, [f"{año_desde}-01-01", f"{año_hasta + 1}-01-01"])
+        for r in rows:
+            r["año"] = str(r.pop("anio"))
 
-    # Devueltas por mes: ItemDevolución solo guarda año+semana (sin fecha
-    # exacta) -- se trae por (año, semana) y se aproxima a mes con
-    # _week_to_month (confirmado con el usuario: preferible aproximar antes
-    # que dejar el mensual sin Devueltas/Neta, aunque el resultado sea una
-    # estimación y no un dato exacto como el resto de esta tabla).
-    dev_rows = conn.execute(_CTE_PIEZAS_PESO + _CTE_PIEZAS_PRECIO + f"""
-        SELECT id.año, id.semana,
-               COALESCE(SUM(id."cantidaddevolución"), 0) as devueltas,
-               ROUND(SUM(id."cantidaddevolución" * ({_PESO_EFECTIVO_ADTR})), 1) as kg_devueltas,
-               ROUND(SUM(id."cantidaddevolución" * ({_PRECIO_EFECTIVO_PESOESTABLECIDO})), 2) as pesos_devueltas
-        FROM "ItemDevolución" id
-        JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza
-        JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
-        LEFT JOIN piezas_precio ppr ON ppr.pieza_id = np.id
-        WHERE id.año >= ? AND id.año <= ?
-        GROUP BY id.año, id.semana
-    """, (año_desde, año_hasta)).fetchall()
+    # Devueltas por (año, semana) -- Access directo, no depende de fecha_modo
+    # (mismo dato para los dos modos, ver _calc_tendencia_anual).
+    dev_rows = access_directo.ejecutar(f"""
+        SELECT id.Año AS año, id.Semana AS semana,
+               Sum(id.CantidadDevolución) AS devueltas,
+               Round(Sum(id.CantidadDevolución * ({_PESO_EFECTIVO_ADTR_ACCESS})), 1) AS kg_devueltas,
+               Round(Sum(id.CantidadDevolución * ({_PRECIO_EFECTIVO_PESOESTABLECIDO_ACCESS})), 2) AS pesos_devueltas
+        FROM ((ItemDevolución id
+            INNER JOIN PesosDePiezas pp ON id.CódPieza = pp.CódPieza)
+            INNER JOIN NombreDePiezas np ON pp.NombreDePiezasId_ = np.ID)
+            LEFT JOIN {_piezas_precio_access()} ppr ON ppr.pieza_id = np.ID
+        WHERE id.Año >= ? AND id.Año <= ?
+        GROUP BY id.Año, id.Semana
+    """, [año_desde, año_hasta])
+
     dev_map: dict[str, dict] = {}
     for dv in dev_rows:
         try:
@@ -3448,13 +4141,16 @@ def _calc_tendencia_mensual(conn: sqlite3.Connection, año_desde: int, año_hast
         except Exception:
             continue
         acc = dev_map.setdefault(ym, {"devueltas": 0, "kg_devueltas": 0.0, "pesos_devueltas": 0.0})
-        acc["devueltas"] += dv["devueltas"]
+        acc["devueltas"] += dv["devueltas"] or 0
         acc["kg_devueltas"] += dv["kg_devueltas"] or 0.0
         acc["pesos_devueltas"] += dv["pesos_devueltas"] or 0.0
 
     resultado = []
     for r in rows:
         d = dict(r)
+        d["entregadas"] = d["entregadas"] or 0
+        d["rechazadas"] = d["rechazadas"] or 0
+        d["producidas"] = d["producidas"] or 0
         ym = f'{d["año"]}-{d["mes"]:02d}'
         dv = dev_map.get(ym, {"devueltas": 0, "kg_devueltas": 0.0, "pesos_devueltas": 0.0})
         d["devueltas"] = dv["devueltas"]
@@ -3504,29 +4200,31 @@ def analytics_overview(desde: Optional[int] = Query(None), hasta: Optional[int] 
     try:
         año_actual = datetime.now().year
         rango_desde, rango_hasta = _año_range_defaults(desde, hasta)
-        tendencia = _calc_tendencia_anual(conn, rango_desde, rango_hasta, fecha_modo)
+        tendencia = _calc_tendencia_anual(rango_desde, rango_hasta, fecha_modo)
 
         # KPIs del año en curso: independientes del rango elegido para el gráfico de tendencia
         año_ent = año_dev = 0
-        for r in _calc_tendencia_anual(conn, año_actual, año_actual):
+        for r in _calc_tendencia_anual(año_actual, año_actual):
             año_ent = r["entregadas"]
             año_dev = r["devueltas"]
 
-        # Top 10 clients (last 2 years) — via ItemDetallePedido join
-        top = conn.execute("""
-            SELECT p.códigocliente as codigo,
-                   c.nombrecliente as nombre,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as fantasia,
-                   COALESCE(SUM(t.cantidadentregada), 0) as entregadas
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
-            JOIN Clientes c ON p.códigocliente = c.códigocliente
-            WHERE p.fechapedido >= ? AND t.cantidadentregada > 0
-            GROUP BY p.códigocliente
-            ORDER BY entregadas DESC
-            LIMIT 10
-        """, (f"{año_actual - 1}-01-01",)).fetchall()
+        # Top 10 clients (last 2 years) — Access directo. TOP en vez de LIMIT,
+        # c.NombreCliente/NombreFantasía repetidos en el GROUP BY (Jet exige
+        # toda columna no agregada ahí, ver analytics_clientes).
+        top = access_directo.ejecutar("""
+            SELECT TOP 10
+                   p.CódigoCliente as codigo,
+                   c.NombreCliente as nombre,
+                   IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) as fantasia,
+                   Sum(t.CantidadEntregada) as entregadas
+            FROM ((Trabajos t
+                INNER JOIN ItemDetallePedido idp ON t.IdItemPedido = idp.IdItemPedido)
+                INNER JOIN Pedidos p ON idp.IdPedido = p.IdPedido)
+                INNER JOIN Clientes c ON p.CódigoCliente = c.CódigoCliente
+            WHERE p.FechaPedido >= ? AND t.CantidadEntregada > 0
+            GROUP BY p.CódigoCliente, c.NombreCliente, c.NombreFantasía
+            ORDER BY Sum(t.CantidadEntregada) DESC
+        """, [f"{año_actual - 1}-01-01"])
 
         n_tablas = len(list_user_tables(conn))
         tasa = round(año_dev / año_ent * 100, 2) if año_ent else 0
@@ -3540,7 +4238,7 @@ def analytics_overview(desde: Optional[int] = Query(None), hasta: Optional[int] 
             "tendencia_desde": rango_desde,
             "tendencia_hasta": rango_hasta,
             "tendencia_modo": fecha_modo,
-            "top_clientes": [dict(r) for r in top],
+            "top_clientes": top,
             "n_tablas": n_tablas,
         }
         if not _tiene_precios(user):
@@ -3554,32 +4252,26 @@ def analytics_overview(desde: Optional[int] = Query(None), hasta: Optional[int] 
 def analytics_tendencia_mensual(desde: Optional[int] = Query(None), hasta: Optional[int] = Query(None),
                                  fecha_modo: str = Query("pedido", pattern="^(pedido|colada)$"),
                                  user: Optional[dict] = Depends(_get_auth_user_optional)):
-    conn = get_db()
-    try:
-        rango_desde, rango_hasta = _año_range_defaults(desde, hasta)
-        resultado = _calc_tendencia_mensual(conn, rango_desde, rango_hasta, fecha_modo)
-        if not _tiene_precios(user):
-            _redactar_precios(resultado)
-        return resultado
-    finally:
-        conn.close()
+    rango_desde, rango_hasta = _año_range_defaults(desde, hasta)
+    resultado = _calc_tendencia_mensual(rango_desde, rango_hasta, fecha_modo)
+    if not _tiene_precios(user):
+        _redactar_precios(resultado)
+    return resultado
 
 
 @app.get("/api/analytics/tendencia/anos")
 def analytics_tendencia_anos():
-    conn = get_db()
-    try:
-        año_actual = datetime.now().year
-        rows = conn.execute("""
-            SELECT DISTINCT CAST(strftime('%Y', fechapedido) AS INTEGER) as y
-            FROM Pedidos
-            WHERE fechapedido IS NOT NULL
-              AND CAST(strftime('%Y', fechapedido) AS INTEGER) BETWEEN 1990 AND ?
-            ORDER BY y
-        """, (año_actual,)).fetchall()
-        return {"años": [r["y"] for r in rows], "año_actual": año_actual}
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access simple). Orden en Python -- Jet/ACE
+    rechaza ORDER BY sobre un alias junto con SELECT DISTINCT en la misma
+    consulta, y la lista es demasiado chica para que importe el orden en SQL."""
+    año_actual = datetime.now().year
+    rows = access_directo.ejecutar("""
+        SELECT DISTINCT Year(fechapedido) AS y
+        FROM Pedidos
+        WHERE fechapedido IS NOT NULL
+          AND Year(fechapedido) BETWEEN 1990 AND ?
+    """, [año_actual])
+    return {"años": sorted(r["y"] for r in rows), "año_actual": año_actual}
 
 
 _MESES_ES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
@@ -3603,92 +4295,86 @@ def analytics_tendencia_export(
     # arman directamente sin esas columnas, en vez de exportarlas vacías.
     con_precios = _tiene_precios(user)
 
-    conn = get_db()
-    try:
-        rango_desde, rango_hasta = _año_range_defaults(desde, hasta)
-        rango_txt = str(rango_desde) if rango_desde == rango_hasta else f"{rango_desde}-{rango_hasta}"
-        wb = Workbook()
-        ws = wb.active
+    rango_desde, rango_hasta = _año_range_defaults(desde, hasta)
+    rango_txt = str(rango_desde) if rango_desde == rango_hasta else f"{rango_desde}-{rango_hasta}"
+    wb = Workbook()
+    ws = wb.active
 
-        if modo == "mensual":
-            ws.title = "Tendencia mensual"
-            header = ["Año", "Mes", "Producidas", "Entregadas", "Rechazadas", "Devueltas (aprox.)", "Entregadas - Devueltas",
-                      "Kg producidas", "Kg entregadas", "Kg rechazadas", "Kg devueltas (aprox.)", "Kg entregadas - Kg devueltas"]
+    if modo == "mensual":
+        ws.title = "Tendencia mensual"
+        header = ["Año", "Mes", "Producidas", "Entregadas", "Rechazadas", "Devueltas (aprox.)", "Entregadas - Devueltas",
+                  "Kg producidas", "Kg entregadas", "Kg rechazadas", "Kg devueltas (aprox.)", "Kg entregadas - Kg devueltas"]
+        if con_precios:
+            header += ["$ producidas (precio vigente)", "$ entregadas (precio vigente)", "$ rechazadas (precio vigente)",
+                       "$ devueltas (aprox., precio vigente)", "$ entregadas - $ devueltas (precio vigente)"]
+        ws.append(header)
+        for r in _calc_tendencia_mensual(rango_desde, rango_hasta, fecha_modo):
+            fila = [
+                int(r["año"]), _MESES_ES[r["mes"] - 1],
+                r["producidas"], r["entregadas"], r["rechazadas"], r["devueltas"], r["neta"],
+                r["kg_producidas"] or 0.0, r["kg_entregadas"] or 0.0, r["kg_rechazadas"] or 0.0, r["kg_devueltas"] or 0.0, r["kg_neta"] or 0.0,
+            ]
             if con_precios:
-                header += ["$ producidas (precio vigente)", "$ entregadas (precio vigente)", "$ rechazadas (precio vigente)",
-                           "$ devueltas (aprox., precio vigente)", "$ entregadas - $ devueltas (precio vigente)"]
-            ws.append(header)
-            for r in _calc_tendencia_mensual(conn, rango_desde, rango_hasta, fecha_modo):
-                fila = [
-                    int(r["año"]), _MESES_ES[r["mes"] - 1],
-                    r["producidas"], r["entregadas"], r["rechazadas"], r["devueltas"], r["neta"],
-                    r["kg_producidas"] or 0.0, r["kg_entregadas"] or 0.0, r["kg_rechazadas"] or 0.0, r["kg_devueltas"] or 0.0, r["kg_neta"] or 0.0,
-                ]
-                if con_precios:
-                    fila += [r["pesos_producidas"] or 0.0, r["pesos_entregadas"] or 0.0, r["pesos_rechazadas"] or 0.0,
-                             r["pesos_devueltas"] or 0.0, r["pesos_neta"] or 0.0]
-                ws.append(fila)
-            filename = f"tendencia_mensual_{rango_txt}.xlsx"
-        else:
-            ws.title = "Tendencia anual"
-            header = ["Año", "Producidas", "Entregadas", "Rechazadas", "% Rechazo", "Devueltas", "Entregadas - Devueltas",
-                      "Kg producidas", "Kg entregadas", "Kg rechazadas", "Kg devueltas", "Kg entregadas - Kg devueltas"]
+                fila += [r["pesos_producidas"] or 0.0, r["pesos_entregadas"] or 0.0, r["pesos_rechazadas"] or 0.0,
+                         r["pesos_devueltas"] or 0.0, r["pesos_neta"] or 0.0]
+            ws.append(fila)
+        filename = f"tendencia_mensual_{rango_txt}.xlsx"
+    else:
+        ws.title = "Tendencia anual"
+        header = ["Año", "Producidas", "Entregadas", "Rechazadas", "% Rechazo", "Devueltas", "Entregadas - Devueltas",
+                  "Kg producidas", "Kg entregadas", "Kg rechazadas", "Kg devueltas", "Kg entregadas - Kg devueltas"]
+        if con_precios:
+            header += ["$ producidas (precio vigente)", "$ entregadas (precio vigente)", "$ rechazadas (precio vigente)",
+                       "$ devueltas (precio vigente)", "$ entregadas - $ devueltas (precio vigente)"]
+        ws.append(header)
+        for r in _calc_tendencia_anual(rango_desde, rango_hasta, fecha_modo):
+            fila = [
+                int(r["año"]), r["producidas"], r["entregadas"], r["rechazadas"], r["pct_rechazo"], r["devueltas"], r["neta"],
+                r["kg_producidas"], r["kg_entregadas"], r["kg_rechazadas"], r["kg_devueltas"], r["kg_neta"],
+            ]
             if con_precios:
-                header += ["$ producidas (precio vigente)", "$ entregadas (precio vigente)", "$ rechazadas (precio vigente)",
-                           "$ devueltas (precio vigente)", "$ entregadas - $ devueltas (precio vigente)"]
-            ws.append(header)
-            for r in _calc_tendencia_anual(conn, rango_desde, rango_hasta, fecha_modo):
-                fila = [
-                    int(r["año"]), r["producidas"], r["entregadas"], r["rechazadas"], r["pct_rechazo"], r["devueltas"], r["neta"],
-                    r["kg_producidas"], r["kg_entregadas"], r["kg_rechazadas"], r["kg_devueltas"], r["kg_neta"],
-                ]
-                if con_precios:
-                    fila += [r["pesos_producidas"], r["pesos_entregadas"], r["pesos_rechazadas"], r["pesos_devueltas"], r["pesos_neta"]]
-                ws.append(fila)
-            filename = f"tendencia_anual_{rango_txt}.xlsx"
+                fila += [r["pesos_producidas"], r["pesos_entregadas"], r["pesos_rechazadas"], r["pesos_devueltas"], r["pesos_neta"]]
+            ws.append(fila)
+        filename = f"tendencia_anual_{rango_txt}.xlsx"
 
-        for cell in ws[1]:
-            cell.font = Font(bold=True)
-        for col_cells in ws.columns:
-            width = max((len(str(c.value)) for c in col_cells if c.value is not None), default=10)
-            ws.column_dimensions[col_cells[0].column_letter].width = max(10, width + 2)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for col_cells in ws.columns:
+        width = max((len(str(c.value)) for c in col_cells if c.value is not None), default=10)
+        ws.column_dimensions[col_cells[0].column_letter].width = max(10, width + 2)
 
-        buf = io.BytesIO()
-        wb.save(buf)
-        buf.seek(0)
-        return StreamingResponse(
-            buf,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-        )
-    finally:
-        conn.close()
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/analytics/clientes")
 def analytics_clientes(search: Optional[str] = Query(None)):
-    conn = get_db()
-    try:
-        where = ""
-        params: list = []
-        if search and search.strip():
-            like = f"%{search.strip()}%"
-            where = " WHERE c.nombrecliente LIKE ? OR c.nombrefantasía LIKE ? OR c.códigocliente LIKE ?"
-            params = [like, like, like]
-        rows = conn.execute(f"""
-            SELECT c.códigocliente as codigo,
-                   c.nombrecliente as nombre,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as fantasia,
-                   COUNT(np.id) as n_piezas
-            FROM Clientes c
-            LEFT JOIN NombreDePiezas np ON np.códcliente = c.códigocliente
-            {where}
-            GROUP BY c.códigocliente
-            ORDER BY c.nombrecliente
-        """, params).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access media) -- Jet exige GROUP BY
+    estricto (toda columna no agregada tiene que estar en el GROUP BY,
+    a diferencia de SQLite que lo permite con solo la PK)."""
+    where = ""
+    params: list = []
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        where = " WHERE c.nombrecliente LIKE ? OR c.nombrefantasía LIKE ? OR c.códigocliente LIKE ?"
+        params = [like, like, like]
+    return access_directo.ejecutar(f"""
+        SELECT c.códigocliente as codigo,
+               c.nombrecliente as nombre,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as fantasia,
+               COUNT(np.id) as n_piezas
+        FROM Clientes c
+        LEFT JOIN NombreDePiezas np ON np.códcliente = c.códigocliente
+        {where}
+        GROUP BY c.códigocliente, c.nombrecliente, c.nombrefantasía
+        ORDER BY c.nombrecliente
+    """, params)
 
 
 @app.get("/api/analytics/mejores_clientes")
@@ -3696,48 +4382,62 @@ def analytics_mejores_clientes(
     date_from: Optional[str] = Query(default=None),
     date_to:   Optional[str] = Query(default=None),
 ):
-    conn = get_db()
-    try:
-        date_filter = ""
-        params: list = []
-        if date_from:
-            date_filter += " AND p.fechapedido >= ?"
-            params.append(date_from)
-        if date_to:
-            date_filter += " AND p.fechapedido <= ?"
-            params.append(date_to)
-        rows = conn.execute(f"""
-            SELECT
-                c.códigocliente                                         AS codigo,
-                COALESCE(c.nombrefantasía, c.nombrecliente)            AS nombre,
-                COUNT(DISTINCT p.idpedido)                             AS n_pedidos,
-                date(MAX(p.fechapedido))                               AS ultimo_pedido,
-                COALESCE(SUM(t.cantidadentregada), 0)                  AS tot_entregada,
-                ROUND(COALESCE(SUM(
-                    CASE WHEN np.pesoestablecido IS NOT NULL AND np.pesoestablecido > 0
-                         THEN t.cantidadentregada * np.pesoestablecido
-                         ELSE 0 END
-                ), 0), 1)                                              AS tot_kg
-            FROM Clientes c
-            JOIN Pedidos p   ON p.códigocliente   = c.códigocliente
-            JOIN ItemDetallePedido idp ON idp.idpedido = p.idpedido
-            JOIN NombreDePiezas np ON np.id = idp.idpieza
-            JOIN Trabajos t  ON t.iditempedido    = idp.iditempedido
-            WHERE t.cantidadentregada > 0{date_filter}
-            GROUP BY c.códigocliente
-            HAVING tot_entregada > 0
-            ORDER BY tot_entregada DESC
-        """, params).fetchall()
-        data = [dict(r) for r in rows]
-        grand_total    = sum(r["tot_entregada"] for r in data) or 1
-
-        grand_total_kg = sum(r["tot_kg"]        for r in data) or 1
-        for r in data:
-            r["pct"]    = round(r["tot_entregada"] / grand_total    * 100, 2)
-            r["pct_kg"] = round(r["tot_kg"]        / grand_total_kg * 100, 2)
-        return data
-    finally:
-        conn.close()
+    # Access directo. n_pedidos usa EXISTS en vez de un derived table con
+    # SELECT DISTINCT correlacionado dos niveles afuera -- confirmado que ese
+    # patrón pierde la correlación con el driver OleDb de este sidecar (el
+    # motor lo trata como un parámetro sin valor, no como columna externa) y
+    # tira "no se han especificado valores para los parámetros requeridos" sin
+    # ninguna pista de que el problema es la anidación. EXISTS correlaciona un
+    # solo nivel por vez (c -> p2, p2 -> el EXISTS de adentro) y sí funciona.
+    date_filter = ""
+    params: list = []
+    sub_filter = ""
+    sub_params: list = []
+    if date_from:
+        date_filter += " AND p.FechaPedido >= ?"
+        params.append(date_from)
+        sub_filter += " AND p2.FechaPedido >= ?"
+        sub_params.append(date_from)
+    if date_to:
+        date_filter += " AND p.FechaPedido <= ?"
+        params.append(date_to)
+        sub_filter += " AND p2.FechaPedido <= ?"
+        sub_params.append(date_to)
+    rows = access_directo.ejecutar(f"""
+        SELECT
+            c.CódigoCliente AS codigo,
+            IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) AS nombre,
+            (SELECT Count(*) FROM Pedidos p2
+                WHERE p2.CódigoCliente = c.CódigoCliente{sub_filter}
+                  AND EXISTS (SELECT 1 FROM ItemDetallePedido idp2
+                              INNER JOIN Trabajos t2 ON t2.IdItemPedido = idp2.IdItemPedido
+                              WHERE idp2.IdPedido = p2.IdPedido AND t2.CantidadEntregada > 0)
+            ) AS n_pedidos,
+            Max(p.FechaPedido) AS ultimo_pedido,
+            Sum(t.CantidadEntregada) AS tot_entregada,
+            Round(Sum(IIF(np.PesoEstablecido IS NOT NULL AND np.PesoEstablecido > 0,
+                          t.CantidadEntregada * np.PesoEstablecido, 0)), 1) AS tot_kg
+        FROM (((Clientes c
+            INNER JOIN Pedidos p ON p.CódigoCliente = c.CódigoCliente)
+            INNER JOIN ItemDetallePedido idp ON idp.IdPedido = p.IdPedido)
+            INNER JOIN NombreDePiezas np ON np.ID = idp.IdPieza)
+            INNER JOIN Trabajos t ON t.IdItemPedido = idp.IdItemPedido
+        WHERE t.CantidadEntregada > 0{date_filter}
+        GROUP BY c.CódigoCliente, c.NombreCliente, c.NombreFantasía
+        HAVING Sum(t.CantidadEntregada) > 0
+        ORDER BY Sum(t.CantidadEntregada) DESC
+    """, sub_params + params)
+    data = rows
+    for r in data:
+        up = r.get("ultimo_pedido")
+        r["ultimo_pedido"] = up[:10] if up else up
+        r["tot_kg"] = r["tot_kg"] or 0.0
+    grand_total    = sum(r["tot_entregada"] for r in data) or 1
+    grand_total_kg = sum(r["tot_kg"]        for r in data) or 1
+    for r in data:
+        r["pct"]    = round(r["tot_entregada"] / grand_total    * 100, 2)
+        r["pct_kg"] = round(r["tot_kg"]        / grand_total_kg * 100, 2)
+    return data
 
 
 @app.get("/api/analytics/rechazos")
@@ -3745,147 +4445,156 @@ def analytics_rechazos(
     date_from: Optional[str] = Query(default=None),
     date_to:   Optional[str] = Query(default=None),
 ):
-    conn = get_db()
-    try:
-        date_filter = ""
-        params: list = []
-        if date_from:
-            date_filter += " AND p.fechapedido >= ?"
-            params.append(date_from)
-        if date_to:
-            date_filter += " AND p.fechapedido <= ?"
-            params.append(date_to)
+    # Access directo. fallo_rows_rech agrupa por el texto libre de
+    # sri.Descripción -- Jet/ACE compara texto sin distinguir mayúsculas/
+    # acentos por default (a diferencia de SQLite, que es case-sensitive), así
+    # que variantes históricas tipeadas distinto ("Frio"/"frio"/"Fria") quedan
+    # fusionadas en una sola fila acá donde en el espejo SQLite salían
+    # separadas -- confirmado comparando ambos motores: afecta solo texto
+    # viejo (datos de 2026 cierran exacto), nunca las cantidades de
+    # piece_rows (esas coinciden al número exacto en todo el historial).
+    date_filter = ""
+    params: list = []
+    if date_from:
+        date_filter += " AND p.FechaPedido >= ?"
+        params.append(date_from)
+    if date_to:
+        date_filter += " AND p.FechaPedido <= ?"
+        params.append(date_to)
 
-        piece_rows = conn.execute(f"""
-            SELECT
-                c.códigocliente                                AS codigo,
-                COALESCE(c.nombrefantasía, c.nombrecliente)   AS nombre,
-                np.id                                          AS idpieza,
-                np.nombrepieza                                 AS pieza_nombre,
-                np.códigopiezapuestoporcliente                 AS pieza_codigo,
-                COALESCE(SUM(t.cantidadrechazada), 0)          AS tot_rechazada,
-                COALESCE(SUM(t.cantidadproducida),  0)         AS tot_producida,
-                COALESCE(SUM(t.cantidadentregada),  0)         AS tot_entregada
-            FROM Clientes c
-            JOIN Pedidos p          ON p.códigocliente   = c.códigocliente
-            JOIN ItemDetallePedido idp ON idp.idpedido   = p.idpedido
-            JOIN NombreDePiezas np  ON np.id             = idp.idpieza
-            JOIN Trabajos t         ON t.iditempedido    = idp.iditempedido
-            WHERE t.cantidadrechazada > 0{date_filter}
-            GROUP BY c.códigocliente, np.id
-            HAVING tot_rechazada > 0
-            ORDER BY codigo, tot_rechazada DESC
-        """, params).fetchall()
+    piece_rows = access_directo.ejecutar(f"""
+        SELECT
+            c.CódigoCliente AS codigo,
+            IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) AS nombre,
+            np.ID AS idpieza, np.NombrePieza AS pieza_nombre,
+            np.CódigoPiezaPuestoPorCliente AS pieza_codigo,
+            Sum(t.CantidadRechazada) AS tot_rechazada,
+            Sum(t.CantidadProducida) AS tot_producida,
+            Sum(t.CantidadEntregada) AS tot_entregada
+        FROM (((Clientes c
+            INNER JOIN Pedidos p ON p.CódigoCliente = c.CódigoCliente)
+            INNER JOIN ItemDetallePedido idp ON idp.IdPedido = p.IdPedido)
+            INNER JOIN NombreDePiezas np ON np.ID = idp.IdPieza)
+            INNER JOIN Trabajos t ON t.IdItemPedido = idp.IdItemPedido
+        WHERE t.CantidadRechazada > 0{date_filter}
+        GROUP BY c.CódigoCliente, c.NombreCliente, c.NombreFantasía, np.ID, np.NombrePieza, np.CódigoPiezaPuestoPorCliente
+        HAVING Sum(t.CantidadRechazada) > 0
+        ORDER BY c.CódigoCliente, Sum(t.CantidadRechazada) DESC
+    """, params)
 
-        fallo_rows_rech = conn.execute(f"""
-            SELECT
-                c.códigocliente  AS codigo,
-                idp.idpieza      AS idpieza,
-                sri.descripción  AS descripcion,
-                COUNT(*)         AS ocurrencias,
-                MAX(substr(t.fechacargaot, 1, 10)) AS ultima_fecha
-            FROM SoluciónRechazoInterno sri
-            JOIN Trabajos t         ON t.iditemtrabajo   = sri.iditemtrabajo
-            JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-            JOIN Pedidos p          ON p.idpedido        = idp.idpedido
-            JOIN Clientes c         ON c.códigocliente   = p.códigocliente
-            WHERE sri.descripción IS NOT NULL
-              AND TRIM(sri.descripción) NOT IN ('', '--'){date_filter}
-            GROUP BY c.códigocliente, idp.idpieza, sri.descripción
-            ORDER BY codigo, idpieza, ocurrencias DESC
-        """, params).fetchall()
+    fallo_rows_rech = access_directo.ejecutar(f"""
+        SELECT
+            c.CódigoCliente AS codigo,
+            idp.IdPieza AS idpieza,
+            sri.Descripción AS descripcion,
+            Count(*) AS ocurrencias,
+            Max(Mid(t.FechaCargaOT, 1, 10)) AS ultima_fecha
+        FROM ((SoluciónRechazoInterno sri
+            INNER JOIN Trabajos t ON t.IdItemTrabajo = sri.IdItemTrabajo)
+            INNER JOIN ItemDetallePedido idp ON idp.IdItemPedido = t.IdItemPedido)
+            INNER JOIN (Pedidos p INNER JOIN Clientes c ON c.CódigoCliente = p.CódigoCliente) ON p.IdPedido = idp.IdPedido
+        WHERE sri.Descripción IS NOT NULL
+          AND Trim(sri.Descripción) NOT IN ('', '--'){date_filter}
+        GROUP BY c.CódigoCliente, idp.IdPieza, sri.Descripción
+        ORDER BY c.CódigoCliente, idp.IdPieza, Count(*) DESC
+    """, params)
 
-        clients: dict = {}
-        for r in piece_rows:
-            cod = r["codigo"]
-            if cod not in clients:
-                clients[cod] = {"codigo": cod, "nombre": r["nombre"],
-                                "tot_rechazada": 0, "tot_producida": 0, "tot_entregada": 0, "piezas": {}}
-            c = clients[cod]
-            c["tot_rechazada"] += r["tot_rechazada"]
-            c["tot_producida"]  += r["tot_producida"]
-            c["tot_entregada"]  += r["tot_entregada"]
-            c["piezas"][r["idpieza"]] = {
-                "idpieza":      r["idpieza"],
-                "nombre":       r["pieza_nombre"],
-                "codigo":       r["pieza_codigo"],
-                "tot_rechazada": r["tot_rechazada"],
-                "tot_producida": r["tot_producida"],
-                "tot_entregada": r["tot_entregada"],
-                "fallos": [],
-            }
+    clients: dict = {}
+    for r in piece_rows:
+        cod = r["codigo"]
+        if cod not in clients:
+            clients[cod] = {"codigo": cod, "nombre": r["nombre"],
+                            "tot_rechazada": 0, "tot_producida": 0, "tot_entregada": 0, "piezas": {}}
+        c = clients[cod]
+        c["tot_rechazada"] += r["tot_rechazada"]
+        c["tot_producida"]  += r["tot_producida"]
+        c["tot_entregada"]  += r["tot_entregada"]
+        c["piezas"][r["idpieza"]] = {
+            "idpieza":      r["idpieza"],
+            "nombre":       r["pieza_nombre"],
+            "codigo":       r["pieza_codigo"],
+            "tot_rechazada": r["tot_rechazada"],
+            "tot_producida": r["tot_producida"],
+            "tot_entregada": r["tot_entregada"],
+            "fallos": [],
+        }
 
-        for r in fallo_rows_rech:
-            cod, pid = r["codigo"], r["idpieza"]
-            if cod in clients and pid in clients[cod]["piezas"]:
-                clients[cod]["piezas"][pid]["fallos"].append(
-                    {"descripcion": r["descripcion"], "ocurrencias": r["ocurrencias"],
-                     "ultima_fecha": r["ultima_fecha"]}
-                )
+    for r in fallo_rows_rech:
+        cod, pid = r["codigo"], r["idpieza"]
+        if cod in clients and pid in clients[cod]["piezas"]:
+            clients[cod]["piezas"][pid]["fallos"].append(
+                {"descripcion": r["descripcion"], "ocurrencias": r["ocurrencias"],
+                 "ultima_fecha": r["ultima_fecha"]}
+            )
 
-        result = []
-        for c in clients.values():
-            c["pct_rechazo"] = round(
-                c["tot_rechazada"] / c["tot_producida"] * 100, 2
-            ) if c["tot_producida"] else 0
-            piezas = sorted(c["piezas"].values(), key=lambda x: x["tot_rechazada"], reverse=True)
-            for p in piezas:
-                p["pct_of_client"] = round(
-                    p["tot_rechazada"] / c["tot_rechazada"] * 100, 1
-                ) if c["tot_rechazada"] else 0
-                p["pct_rechazo"] = round(
-                    p["tot_rechazada"] / p["tot_producida"] * 100, 1
-                ) if p["tot_producida"] else 0
-                tot_g = sum(g["ocurrencias"] for g in p["fallos"])
-                for g in p["fallos"]:
-                    g["pct"] = round(g["ocurrencias"] / tot_g * 100, 1) if tot_g else 0
-            c["piezas"] = piezas
-            result.append(c)
+    result = []
+    for c in clients.values():
+        c["pct_rechazo"] = round(
+            c["tot_rechazada"] / c["tot_producida"] * 100, 2
+        ) if c["tot_producida"] else 0
+        piezas = sorted(c["piezas"].values(), key=lambda x: x["tot_rechazada"], reverse=True)
+        for p in piezas:
+            p["pct_of_client"] = round(
+                p["tot_rechazada"] / c["tot_rechazada"] * 100, 1
+            ) if c["tot_rechazada"] else 0
+            p["pct_rechazo"] = round(
+                p["tot_rechazada"] / p["tot_producida"] * 100, 1
+            ) if p["tot_producida"] else 0
+            tot_g = sum(g["ocurrencias"] for g in p["fallos"])
+            for g in p["fallos"]:
+                g["pct"] = round(g["ocurrencias"] / tot_g * 100, 1) if tot_g else 0
+        c["piezas"] = piezas
+        result.append(c)
 
-        result.sort(key=lambda x: x["tot_rechazada"], reverse=True)
-        return result
-    finally:
-        conn.close()
+    result.sort(key=lambda x: x["tot_rechazada"], reverse=True)
+    return result
 
 
 @app.get("/api/analytics/rechazos_moldeador")
 def analytics_rechazos_moldeador(anio_desde: int = Query(default=2024)):
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT r.códigoresponsable as cod,
-                   r.apellidoynombreresponsable as nombre,
-                   SUM(t.cantidadrechazada) as rechazadas,
-                   SUM(t.cantidadreparada)  as reparadas,
-                   SUM(t.cantidadproducida) as producidas
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            JOIN Responsables r ON r.códigoresponsable = t.códigoresponsable1
-            WHERE fpf.fecha >= ?
-              AND t.códfundición IS NOT NULL
-              AND t.códigoresponsable1 NOT IN (-90,-91,-92,-93,-94,300)
-              AND (r.códsector < 2 OR r.códsector = 6)
-            GROUP BY r.códigoresponsable
-            HAVING rechazadas > 0
-            ORDER BY rechazadas DESC
-        """, (f"{anio_desde}-01-01",)).fetchall()
-        result = []
-        for r in rows:
-            prod = r["producidas"] or 0
-            rech = r["rechazadas"] or 0
-            rep  = r["reparadas"]  or 0
-            result.append({
-                "cod":        r["cod"],
-                "nombre":     r["nombre"],
-                "producidas": prod,
-                "rechazadas": rech,
-                "reparadas":  rep,
-                "pct_rechazo":   round(rech / prod * 100, 2) if prod else 0,
-                "pct_reparacion": round(rep / prod * 100, 2) if prod else 0,
-            })
-        return result
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access media) -- HAVING <alias> tiene la
+    misma restricción que ORDER BY <alias> en Jet cuando el alias es de un
+    agregado: hay que repetir la expresión real. El subquery derivado
+    (FROM (SELECT ...) fpf) sí funciona sin cambios.
+
+    CódFundición tiene padding de ceros inconsistente entre Trabajos y
+    FundiciónPorFecha (ej. '1822' vs '001822') -- comparar como texto plano
+    pierde filas en silencio (confirmado: +502 producidas desde 2024 al
+    normalizar). Format(..., "000000") normaliza sin el costo de CLng()
+    (que cuelga al sidecar en un join sin índice usable)."""
+    rows = access_directo.ejecutar("""
+        SELECT r.códigoresponsable as cod,
+               r.apellidoynombreresponsable as nombre,
+               SUM(t.cantidadrechazada) as rechazadas,
+               SUM(t.cantidadreparada)  as reparadas,
+               SUM(t.cantidadproducida) as producidas
+        FROM (Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf
+                ON fpf.cf = Format(t.códfundición, "000000"))
+            INNER JOIN Responsables r ON r.códigoresponsable = t.códigoresponsable1
+        WHERE fpf.fecha >= ?
+          AND t.códfundición IS NOT NULL
+          AND t.códigoresponsable1 NOT IN (-90,-91,-92,-93,-94,300)
+          AND (r.códsector < 2 OR r.códsector = 6)
+        GROUP BY r.códigoresponsable, r.apellidoynombreresponsable
+        HAVING SUM(t.cantidadrechazada) > 0
+        ORDER BY SUM(t.cantidadrechazada) DESC
+    """, [f"{anio_desde}-01-01"])
+    result = []
+    for r in rows:
+        prod = r["producidas"] or 0
+        rech = r["rechazadas"] or 0
+        rep  = r["reparadas"]  or 0
+        result.append({
+            "cod":        r["cod"],
+            "nombre":     r["nombre"],
+            "producidas": prod,
+            "rechazadas": rech,
+            "reparadas":  rep,
+            "pct_rechazo":   round(rech / prod * 100, 2) if prod else 0,
+            "pct_reparacion": round(rep / prod * 100, 2) if prod else 0,
+        })
+    return result
 
 
 @app.get("/api/analytics/devoluciones")
@@ -3893,170 +4602,167 @@ def analytics_devoluciones(
     date_from: Optional[str] = Query(default=None),
     date_to:   Optional[str] = Query(default=None),
 ):
-    conn = get_db()
-    try:
-        # Filtro para ItemDevolución: usar (año*100 + semana) para precisión semanal.
-        # Evita incluir semanas del mismo año que caen fuera del rango pedido.
-        def _iso_week_key(date_str: str) -> int:
-            d = date_cls.fromisoformat(date_str[:10])
-            iso_year, iso_week, _ = d.isocalendar()
-            return iso_year * 100 + iso_week
+    # Access directo. fallo_rows (SoluciónDevolución.Descripción) tiene el
+    # mismo merge por case/acento histórico que fallo_rows_rech en
+    # analytics_rechazos -- ver comentario ahí, misma causa, mismo alcance
+    # (solo texto viejo, piece_rows/ent_rows cierran exacto en todo el
+    # historial).
+    #
+    # Filtro para ItemDevolución: usar (año*100 + semana) para precisión semanal.
+    # Evita incluir semanas del mismo año que caen fuera del rango pedido.
+    def _iso_week_key(date_str: str) -> int:
+        d = date_cls.fromisoformat(date_str[:10])
+        iso_year, iso_week, _ = d.isocalendar()
+        return iso_year * 100 + iso_week
 
-        yf = ""
-        params_p: list = []
-        params_f: list = []
-        if date_from:
-            yf += " AND (id.año * 100 + id.semana) >= ?"
-            params_p.append(_iso_week_key(date_from))
-            params_f.append(_iso_week_key(date_from))
-        if date_to:
-            yf += " AND (id.año * 100 + id.semana) <= ?"
-            params_p.append(_iso_week_key(date_to))
-            params_f.append(_iso_week_key(date_to))
+    yf = ""
+    params_p: list = []
+    params_f: list = []
+    if date_from:
+        yf += " AND (id.Año * 100 + id.Semana) >= ?"
+        params_p.append(_iso_week_key(date_from))
+        params_f.append(_iso_week_key(date_from))
+    if date_to:
+        yf += " AND (id.Año * 100 + id.Semana) <= ?"
+        params_p.append(_iso_week_key(date_to))
+        params_f.append(_iso_week_key(date_to))
 
-        # Usar códpieza → PesosDePiezas → NombreDePiezas (cobertura 100%).
-        # SoluciónDevolución solo cubre ~80-90% de los registros; los más recientes
-        # aún no tienen SD cargada en Access, por lo que se pierden con el JOIN anterior.
-        piece_rows = conn.execute(f"""
-            SELECT
-                np.códcliente                                          AS codigo,
-                COALESCE(c.nombrefantasía, c.nombrecliente)            AS nombre,
-                np.id                                                  AS idpieza,
-                np.nombrepieza                                         AS pieza_nombre,
-                np.códigopiezapuestoporcliente                         AS pieza_codigo,
-                COALESCE(SUM(id."cantidaddevolución"), 0)              AS tot_devuelta
-            FROM "ItemDevolución" id
-            JOIN PesosDePiezas pp  ON pp.códpieza = id.códpieza
-            JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            JOIN Clientes c        ON c.códigocliente = np.códcliente
-            WHERE 1=1{yf}
-            GROUP BY np.códcliente, np.id
-            HAVING tot_devuelta > 0
-            ORDER BY codigo, tot_devuelta DESC
-        """, params_p).fetchall()
+    # Usar CódPieza → PesosDePiezas → NombreDePiezas (cobertura 100%).
+    # SoluciónDevolución solo cubre ~80-90% de los registros; los más recientes
+    # aún no tienen SD cargada en Access, por lo que se pierden con el JOIN anterior.
+    piece_rows = access_directo.ejecutar(f"""
+        SELECT
+            np.CódCliente AS codigo,
+            IIF(c.NombreFantasía IS NULL, c.NombreCliente, c.NombreFantasía) AS nombre,
+            np.ID AS idpieza, np.NombrePieza AS pieza_nombre,
+            np.CódigoPiezaPuestoPorCliente AS pieza_codigo,
+            Sum(id.CantidadDevolución) AS tot_devuelta
+        FROM ((ItemDevolución id
+            INNER JOIN PesosDePiezas pp ON pp.CódPieza = id.CódPieza)
+            INNER JOIN NombreDePiezas np ON np.ID = pp.NombreDePiezasId_)
+            INNER JOIN Clientes c ON c.CódigoCliente = np.CódCliente
+        WHERE 1=1{yf}
+        GROUP BY np.CódCliente, np.ID, np.NombrePieza, np.CódigoPiezaPuestoPorCliente, c.NombreFantasía, c.NombreCliente
+        HAVING Sum(id.CantidadDevolución) > 0
+        ORDER BY np.CódCliente, Sum(id.CantidadDevolución) DESC
+    """, params_p)
 
-        # Fallos: SoluciónDevolución sigue siendo la fuente de descripciones,
-        # pero la pieza se identifica via códpieza para consistencia con piece_rows.
-        fallo_rows = conn.execute(f"""
-            SELECT
-                np.códcliente                 AS codigo,
-                np.id                         AS idpieza,
-                sd.descripción                AS descripcion,
-                COUNT(*)                      AS ocurrencias,
-                MAX(id.año * 100 + id.semana) AS ultimo_yw
-            FROM "SoluciónDevolución" sd
-            JOIN "ItemDevolución" id ON id.iddevol = sd.iddevol
-            JOIN PesosDePiezas pp  ON pp.códpieza = id.códpieza
-            JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            WHERE sd.descripción IS NOT NULL
-              AND TRIM(sd.descripción) NOT IN ('', '--'){yf}
-            GROUP BY np.códcliente, np.id, sd.descripción
-            ORDER BY codigo, idpieza, ocurrencias DESC
-        """, params_f).fetchall()
+    # Fallos: SoluciónDevolución sigue siendo la fuente de descripciones,
+    # pero la pieza se identifica via CódPieza para consistencia con piece_rows.
+    fallo_rows = access_directo.ejecutar(f"""
+        SELECT
+            np.CódCliente AS codigo,
+            np.ID AS idpieza,
+            sd.Descripción AS descripcion,
+            Count(*) AS ocurrencias,
+            Max(id.Año * 100 + id.Semana) AS ultimo_yw
+        FROM ((SoluciónDevolución sd
+            INNER JOIN ItemDevolución id ON id.IdDevol = sd.IdDevol)
+            INNER JOIN PesosDePiezas pp ON pp.CódPieza = id.CódPieza)
+            INNER JOIN NombreDePiezas np ON np.ID = pp.NombreDePiezasId_
+        WHERE sd.Descripción IS NOT NULL
+          AND Trim(sd.Descripción) NOT IN ('', '--'){yf}
+        GROUP BY np.CódCliente, np.ID, sd.Descripción
+        ORDER BY np.CódCliente, np.ID, Count(*) DESC
+    """, params_f)
 
-        # Entregadas por cliente+pieza: usar fechas exactas igual que rechazos
-        ent_yf = ""
-        ent_params: list = []
-        if date_from:
-            ent_yf += " AND p.fechapedido >= ?"
-            ent_params.append(date_from)
-        if date_to:
-            ent_yf += " AND p.fechapedido <= ?"
-            ent_params.append(date_to)
+    # Entregadas por cliente+pieza: usar fechas exactas igual que rechazos
+    ent_yf = ""
+    ent_params: list = []
+    if date_from:
+        ent_yf += " AND p.FechaPedido >= ?"
+        ent_params.append(date_from)
+    if date_to:
+        ent_yf += " AND p.FechaPedido <= ?"
+        ent_params.append(date_to)
 
-        ent_rows = conn.execute(f"""
-            SELECT np.códcliente AS codigo, np.id AS idpieza,
-                   COALESCE(SUM(t.cantidadentregada), 0) AS tot_entregada
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p             ON idp.idpedido   = p.idpedido
-            JOIN NombreDePiezas np     ON idp.idpieza    = np.id
-            WHERE t.cantidadentregada > 0{ent_yf}
-            GROUP BY np.códcliente, np.id
-        """, ent_params).fetchall()
-        ent_map = {(r["codigo"], r["idpieza"]): r["tot_entregada"] for r in ent_rows}
+    ent_rows = access_directo.ejecutar(f"""
+        SELECT np.CódCliente AS codigo, np.ID AS idpieza,
+               Sum(t.CantidadEntregada) AS tot_entregada
+        FROM ((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.IdItemPedido = idp.IdItemPedido)
+            INNER JOIN Pedidos p ON idp.IdPedido = p.IdPedido)
+            INNER JOIN NombreDePiezas np ON idp.IdPieza = np.ID
+        WHERE t.CantidadEntregada > 0{ent_yf}
+        GROUP BY np.CódCliente, np.ID
+    """, ent_params)
+    ent_map = {(r["codigo"], r["idpieza"]): (r["tot_entregada"] or 0) for r in ent_rows}
 
-        clients: dict = {}
-        for r in piece_rows:
-            cod = r["codigo"]
-            if cod not in clients:
-                clients[cod] = {"codigo": cod, "nombre": r["nombre"],
-                                "tot_devuelta": 0, "tot_entregada": 0, "piezas": {}}
-            c = clients[cod]
-            ent = ent_map.get((cod, r["idpieza"]), 0)
-            c["tot_devuelta"]  += r["tot_devuelta"]
-            c["tot_entregada"] += ent
-            c["piezas"][r["idpieza"]] = {
-                "idpieza":      r["idpieza"],
-                "nombre":       r["pieza_nombre"],
-                "codigo":       r["pieza_codigo"],
-                "tot_devuelta": r["tot_devuelta"],
-                "tot_entregada": ent,
-                "fallos": [],
-            }
+    clients: dict = {}
+    for r in piece_rows:
+        cod = r["codigo"]
+        if cod not in clients:
+            clients[cod] = {"codigo": cod, "nombre": r["nombre"],
+                            "tot_devuelta": 0, "tot_entregada": 0, "piezas": {}}
+        c = clients[cod]
+        ent = ent_map.get((cod, r["idpieza"]), 0)
+        c["tot_devuelta"]  += r["tot_devuelta"]
+        c["tot_entregada"] += ent
+        c["piezas"][r["idpieza"]] = {
+            "idpieza":      r["idpieza"],
+            "nombre":       r["pieza_nombre"],
+            "codigo":       r["pieza_codigo"],
+            "tot_devuelta": r["tot_devuelta"],
+            "tot_entregada": ent,
+            "fallos": [],
+        }
 
-        for r in fallo_rows:
-            cod, pid = r["codigo"], r["idpieza"]
-            if cod in clients and pid in clients[cod]["piezas"]:
-                yw = r["ultimo_yw"] or 0
-                clients[cod]["piezas"][pid]["fallos"].append(
-                    {"descripcion": r["descripcion"], "ocurrencias": r["ocurrencias"],
-                     "ultima_semana": yw % 100, "ultimo_año": yw // 100}
-                )
+    for r in fallo_rows:
+        cod, pid = r["codigo"], r["idpieza"]
+        if cod in clients and pid in clients[cod]["piezas"]:
+            yw = r["ultimo_yw"] or 0
+            clients[cod]["piezas"][pid]["fallos"].append(
+                {"descripcion": r["descripcion"], "ocurrencias": r["ocurrencias"],
+                 "ultima_semana": yw % 100, "ultimo_año": yw // 100}
+            )
 
-        result = []
-        for c in clients.values():
-            c["pct_devolucion"] = round(
-                c["tot_devuelta"] / c["tot_entregada"] * 100, 2
-            ) if c["tot_entregada"] else 0
-            piezas = sorted(c["piezas"].values(), key=lambda x: x["tot_devuelta"], reverse=True)
-            for p in piezas:
-                p["pct_of_client"] = round(
-                    p["tot_devuelta"] / c["tot_devuelta"] * 100, 1
-                ) if c["tot_devuelta"] else 0
-                p["pct_devolucion"] = round(
-                    p["tot_devuelta"] / p["tot_entregada"] * 100, 1
-                ) if p["tot_entregada"] else 0
-                tot_f = sum(f["ocurrencias"] for f in p["fallos"])
-                for f in p["fallos"]:
-                    f["pct"] = round(f["ocurrencias"] / tot_f * 100, 1) if tot_f else 0
-            c["piezas"] = piezas
-            result.append(c)
+    result = []
+    for c in clients.values():
+        c["pct_devolucion"] = round(
+            c["tot_devuelta"] / c["tot_entregada"] * 100, 2
+        ) if c["tot_entregada"] else 0
+        piezas = sorted(c["piezas"].values(), key=lambda x: x["tot_devuelta"], reverse=True)
+        for p in piezas:
+            p["pct_of_client"] = round(
+                p["tot_devuelta"] / c["tot_devuelta"] * 100, 1
+            ) if c["tot_devuelta"] else 0
+            p["pct_devolucion"] = round(
+                p["tot_devuelta"] / p["tot_entregada"] * 100, 1
+            ) if p["tot_entregada"] else 0
+            tot_f = sum(f["ocurrencias"] for f in p["fallos"])
+            for f in p["fallos"]:
+                f["pct"] = round(f["ocurrencias"] / tot_f * 100, 1) if tot_f else 0
+        c["piezas"] = piezas
+        result.append(c)
 
-        result.sort(key=lambda x: x["tot_devuelta"], reverse=True)
-        return result
-    finally:
-        conn.close()
+    result.sort(key=lambda x: x["tot_devuelta"], reverse=True)
+    return result
 
 
 @app.get("/api/analytics/devoluciones_pendientes")
 def analytics_devoluciones_pendientes():
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT id.iddevol,
-                   id.año,
-                   id.semana,
-                   id."cantidaddevolución" as cantidad,
-                   np.nombrepieza as nombre_pieza,
-                   np.códigopiezapuestoporcliente as codigo_pieza,
-                   np.códcliente as cliente_cod,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre
-            FROM "ItemDevolución" id
-            JOIN PesosDePiezas pp  ON pp.códpieza = id.códpieza
-            JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            LEFT JOIN Clientes c   ON c.códigocliente = np.códcliente
-            LEFT JOIN "SoluciónDevolución" sd ON sd.iddevol = id.iddevol
-            WHERE sd.iddevol IS NULL
-              AND id."cantidaddevolución" > 0
-            ORDER BY id.año DESC, id.semana DESC
-        """).fetchall()
-        return [
-            {**dict(r), "fecha_rango": _iso_week_label(r["año"], r["semana"])}
-            for r in rows
-        ]
-    finally:
-        conn.close()
+    rows = access_directo.ejecutar("""
+        SELECT id.iddevol,
+               id.año,
+               id.semana,
+               id.[cantidaddevolución] as cantidad,
+               np.nombrepieza as nombre_pieza,
+               np.códigopiezapuestoporcliente as codigo_pieza,
+               np.códcliente as cliente_cod,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre
+        FROM ((([ItemDevolución] id
+        INNER JOIN PesosDePiezas pp  ON pp.códpieza = id.códpieza)
+        INNER JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_)
+        LEFT JOIN Clientes c   ON c.códigocliente = np.códcliente)
+        LEFT JOIN [SoluciónDevolución] sd ON sd.iddevol = id.iddevol
+        WHERE sd.iddevol IS NULL
+          AND id.[cantidaddevolución] > 0
+        ORDER BY id.año DESC, id.semana DESC
+    """)
+    return [
+        {**dict(r), "fecha_rango": _iso_week_label(r["año"], r["semana"])}
+        for r in rows
+    ]
 
 
 @app.get("/api/analytics/entregas_devol")
@@ -4066,424 +4772,414 @@ def analytics_entregas_devol(
     date_to:   Optional[str]  = Query(None),
     piezas:    List[int]      = Query(default=[]),
 ):
-    conn = get_db()
-    try:
-        cl = conn.execute("""
-            SELECT códigocliente as codigo,
-                   COALESCE(nombrefantasía, nombrecliente) as nombre
-            FROM Clientes WHERE códigocliente = ?
-        """, (cliente,)).fetchone()
-        if not cl:
-            raise HTTPException(404, f"Cliente '{cliente}' no encontrado")
+    cl = _access_first("""
+        SELECT códigocliente as codigo,
+               IIF(nombrefantasía IS NULL, nombrecliente, nombrefantasía) as nombre
+        FROM Clientes WHERE códigocliente = ?
+    """, (cliente,))
+    if not cl:
+        raise HTTPException(404, f"Cliente '{cliente}' no encontrado")
 
-        # ── Entregas via ItemDetalle + Remitos ─────────────────────────────
-        date_f: str = ""
-        date_p: list = []
-        if date_from:
-            date_f += " AND substr(r.fecharemito,1,10) >= ?"
-            date_p.append(date_from[:10])
-        if date_to:
-            date_f += " AND substr(r.fecharemito,1,10) <= ?"
-            date_p.append(date_to[:10])
-        pieza_f_ent: str = ""
-        if piezas:
-            ph = ",".join("?" * len(piezas))
-            pieza_f_ent = f" AND pp.nombredepiezasid_ IN ({ph})"
-            date_p = date_p + list(piezas)
+    # ── Entregas via ItemDetalle + Remitos ─────────────────────────────
+    date_f: str = ""
+    date_p: list = []
+    if date_from:
+        date_f += " AND r.fecharemito >= CDate(?)"
+        date_p.append(date_from[:10])
+    if date_to:
+        date_f += " AND r.fecharemito < DateAdd('d', 1, CDate(?))"
+        date_p.append(date_to[:10])
+    pieza_f_ent: str = ""
+    if piezas:
+        ph = ",".join("?" * len(piezas))
+        pieza_f_ent = f" AND pp.nombredepiezasid_ IN ({ph})"
+        date_p = date_p + list(piezas)
 
-        ent_rows = conn.execute(f"""
-            SELECT
-                COALESCE(np.códigopiezapuestoporcliente,
-                         CAST(id.códpieza AS TEXT))        AS codigo,
-                COALESCE(np.nombrepieza,
-                         CAST(id.códpieza AS TEXT))        AS nombre,
-                r.idnroremito                              AS remito,
-                id.cantidad                               AS cant,
-                p.nropedido                               AS oc,
-                substr(r.fecharemito, 1, 10)              AS fecha
-            FROM ItemDetalle id
-            JOIN Remitos r ON r.idnroremito = id.idnroremito
-            LEFT JOIN PesosDePiezas pp  ON pp.códpieza         = id.códpieza
-            LEFT JOIN NombreDePiezas np ON np.id               = pp.nombredepiezasid_
-            LEFT JOIN Trabajos t        ON t.iditemtrabajo      = id.iditemtrabajo
-            LEFT JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-            LEFT JOIN Pedidos p         ON p.idpedido           = idp.idpedido
-            WHERE r.códigocliente = ?
-              AND (r.marcaborrar IS NULL OR r.marcaborrar = 'False')
-              AND id.cantidad > 0{date_f}{pieza_f_ent}
-            ORDER BY r.fecharemito, r.idnroremito, COALESCE(np.nombrepieza, '')
-        """, [cliente] + date_p).fetchall()
+    ent_rows = access_directo.ejecutar(f"""
+        SELECT
+            IIF(np.códigopiezapuestoporcliente IS NULL, id.códpieza & '', np.códigopiezapuestoporcliente)        AS codigo,
+            IIF(np.nombrepieza IS NULL, id.códpieza & '', np.nombrepieza)        AS nombre,
+            r.idnroremito                              AS remito,
+            id.cantidad                               AS cant,
+            p.nropedido                               AS oc,
+            Format(r.fecharemito, 'yyyy-mm-dd')              AS fecha
+        FROM (((((ItemDetalle id
+        INNER JOIN Remitos r ON r.idnroremito = id.idnroremito)
+        LEFT JOIN PesosDePiezas pp  ON pp.códpieza         = id.códpieza)
+        LEFT JOIN NombreDePiezas np ON np.id               = pp.nombredepiezasid_)
+        LEFT JOIN Trabajos t        ON t.iditemtrabajo      = id.iditemtrabajo)
+        LEFT JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+        LEFT JOIN Pedidos p         ON p.idpedido           = idp.idpedido
+        WHERE r.códigocliente = ?
+          AND (r.marcaborrar IS NULL OR r.marcaborrar = False)
+          AND id.cantidad > 0{date_f}{pieza_f_ent}
+        ORDER BY r.fecharemito, r.idnroremito, IIF(np.nombrepieza IS NULL, '', np.nombrepieza)
+    """, [cliente] + date_p)
 
-        # ── Devoluciones via ItemDevolución → PesosDePiezas ────────────────
-        def _iso_wk(ds: str) -> int:
-            from datetime import date as _d
-            d = _d.fromisoformat(ds[:10])
-            y, w, _ = d.isocalendar()
-            return y * 100 + w
+    # ── Devoluciones via ItemDevolución → PesosDePiezas ────────────────
+    def _iso_wk(ds: str) -> int:
+        from datetime import date as _d
+        d = _d.fromisoformat(ds[:10])
+        y, w, _ = d.isocalendar()
+        return y * 100 + w
 
-        wf: str = ""
-        wp: list = []
-        if date_from:
-            wf += " AND (id.año * 100 + id.semana) >= ?"
-            wp.append(_iso_wk(date_from))
-        if date_to:
-            wf += " AND (id.año * 100 + id.semana) <= ?"
-            wp.append(_iso_wk(date_to))
-        if piezas:
-            ph = ",".join("?" * len(piezas))
-            wf += f" AND np.id IN ({ph})"
-            wp = wp + list(piezas)
+    wf: str = ""
+    wp: list = []
+    if date_from:
+        wf += " AND (id.año * 100 + id.semana) >= ?"
+        wp.append(_iso_wk(date_from))
+    if date_to:
+        wf += " AND (id.año * 100 + id.semana) <= ?"
+        wp.append(_iso_wk(date_to))
+    if piezas:
+        ph = ",".join("?" * len(piezas))
+        wf += f" AND np.id IN ({ph})"
+        wp = wp + list(piezas)
 
-        dev_rows = conn.execute(f"""
-            SELECT
-                np.códigopiezapuestoporcliente  AS codigo,
-                np.nombrepieza                  AS nombre,
-                id."cantidaddevolución"         AS cant,
-                id.iddevol                      AS doc,
-                id.año                          AS anio,
-                id.semana                       AS semana
-            FROM "ItemDevolución" id
-            JOIN PesosDePiezas pp  ON pp.códpieza = id.códpieza
-            JOIN NombreDePiezas np ON np.id        = pp.nombredepiezasid_
-            WHERE np.códcliente = ?{wf}
-              AND id."cantidaddevolución" > 0
-            ORDER BY id.año, id.semana, np.nombrepieza
-        """, [cliente] + wp).fetchall()
+    dev_rows = access_directo.ejecutar(f"""
+        SELECT
+            np.códigopiezapuestoporcliente  AS codigo,
+            np.nombrepieza                  AS nombre,
+            id.[cantidaddevolución]         AS cant,
+            id.iddevol                      AS doc,
+            id.año                          AS anio,
+            id.semana                       AS semana
+        FROM ([ItemDevolución] id
+        INNER JOIN PesosDePiezas pp  ON pp.códpieza = id.códpieza)
+        INNER JOIN NombreDePiezas np ON np.id        = pp.nombredepiezasid_
+        WHERE np.códcliente = ?{wf}
+          AND id.[cantidaddevolución] > 0
+        ORDER BY id.año, id.semana, np.nombrepieza
+    """, [cliente] + wp)
 
-        def _wk_date(anio, semana) -> str | None:
-            try:
-                from datetime import datetime as _dt
-                return _dt.fromisocalendar(int(anio), int(semana), 1).strftime("%Y-%m-%d")
-            except Exception:
-                return None
+    def _wk_date(anio, semana) -> str | None:
+        try:
+            from datetime import datetime as _dt
+            return _dt.fromisocalendar(int(anio), int(semana), 1).strftime("%Y-%m-%d")
+        except Exception:
+            return None
 
-        total_ent = sum((r["cant"] or 0) for r in ent_rows)
-        total_dev = sum((r["cant"] or 0) for r in dev_rows)
-        pct = round(total_dev / total_ent * 100, 2) if total_ent else 0
+    total_ent = sum((r["cant"] or 0) for r in ent_rows)
+    total_dev = sum((r["cant"] or 0) for r in dev_rows)
+    pct = round(total_dev / total_ent * 100, 2) if total_ent else 0
 
-        return {
-            "cliente": dict(cl),
-            "entregas": [
-                {
-                    "codigo": r["codigo"],
-                    "nombre": r["nombre"],
-                    "remito": r["remito"],
-                    "cant":   r["cant"],
-                    "oc":     r["oc"],
-                    "fecha":  r["fecha"],
-                }
-                for r in ent_rows
-            ],
-            "devoluciones": [
-                {
-                    "codigo": r["codigo"],
-                    "nombre": r["nombre"],
-                    "cant":   r["cant"],
-                    "doc":    r["doc"],
-                    "semana": _iso_week_label(r["anio"], r["semana"]),
-                    "fecha":  _wk_date(r["anio"], r["semana"]),
-                }
-                for r in dev_rows
-            ],
-            "totales": {
-                "entregas":     total_ent,
-                "devoluciones": total_dev,
-                "pct":          pct,
-            },
-        }
-    finally:
-        conn.close()
+    return {
+        "cliente": dict(cl),
+        "entregas": [
+            {
+                "codigo": r["codigo"],
+                "nombre": r["nombre"],
+                "remito": r["remito"],
+                "cant":   r["cant"],
+                "oc":     r["oc"],
+                "fecha":  r["fecha"],
+            }
+            for r in ent_rows
+        ],
+        "devoluciones": [
+            {
+                "codigo": r["codigo"],
+                "nombre": r["nombre"],
+                "cant":   r["cant"],
+                "doc":    r["doc"],
+                "semana": _iso_week_label(r["anio"], r["semana"]),
+                "fecha":  _wk_date(r["anio"], r["semana"]),
+            }
+            for r in dev_rows
+        ],
+        "totales": {
+            "entregas":     total_ent,
+            "devoluciones": total_dev,
+            "pct":          pct,
+        },
+    }
 
 
 @app.get("/api/analytics/tendencia_piezas")
 def analytics_tendencia_piezas(ids: List[int] = Query(default=[])):
     if not ids:
         return {"piezas": [], "anual": []}
-    conn = get_db()
-    try:
-        ph = ",".join("?" * len(ids))
+    ph = ",".join("?" * len(ids))
 
-        # Piece names
-        piezas_rows = conn.execute(
-            f"SELECT np.id, np.nombrepieza as nombre, "
-            f"np.códigopiezapuestoporcliente as codigo, "
-            f"COALESCE(c.nombrefantasía, c.nombrecliente) as cliente, "
-            f"np.pesoestablecido as peso "
-            f"FROM NombreDePiezas np "
-            f"LEFT JOIN Clientes c ON c.códigocliente = np.códcliente "
-            f"WHERE np.id IN ({ph})",
-            ids,
-        ).fetchall()
+    # Piece names
+    piezas_rows = access_directo.ejecutar(
+        f"""
+        SELECT np.id, np.nombrepieza as nombre,
+               np.códigopiezapuestoporcliente as codigo,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente,
+               np.pesoestablecido as peso
+        FROM NombreDePiezas np
+        LEFT JOIN Clientes c ON c.códigocliente = np.códcliente
+        WHERE np.id IN ({ph})
+        """,
+        ids,
+    )
 
-        # Annual rechazos & entregas from Trabajos (with kg via pesoestablecido)
-        ent_rows = conn.execute(
-            f"SELECT strftime('%Y', p.fechapedido) as año, "
-            f"COALESCE(SUM(t.cantidadproducida), 0) as producidas, "
-            f"COALESCE(SUM(t.cantidadrechazada), 0) as rechazadas, "
-            f"COALESCE(SUM(t.cantidadentregada), 0) as entregadas, "
-            f"ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadentregada * np.pesoestablecido ELSE 0 END), 1) as kg_entregadas, "
-            f"ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadrechazada * np.pesoestablecido ELSE 0 END), 1) as kg_rechazadas, "
-            f"ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadproducida * np.pesoestablecido ELSE 0 END), 1) as kg_producidas "
-            f"FROM Trabajos t "
-            f"JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido "
-            f"JOIN Pedidos p ON idp.idpedido = p.idpedido "
-            f"LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id "
-            f"WHERE idp.idpieza IN ({ph}) AND p.fechapedido IS NOT NULL "
-            f"GROUP BY año ORDER BY año",
-            ids,
-        ).fetchall()
+    # Annual rechazos & entregas from Trabajos (with kg via pesoestablecido)
+    ent_rows = access_directo.ejecutar(
+        f"""
+        SELECT Format(p.fechapedido, 'yyyy') as año,
+               IIF(SUM(t.cantidadproducida) IS NULL, 0, SUM(t.cantidadproducida)) as producidas,
+               IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada)) as rechazadas,
+               IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) as entregadas,
+               ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadentregada * np.pesoestablecido, 0)), 1) as kg_entregadas,
+               ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadrechazada * np.pesoestablecido, 0)), 1) as kg_rechazadas,
+               ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadproducida * np.pesoestablecido, 0)), 1) as kg_producidas
+        FROM ((Trabajos t
+        INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+        INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
+        LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id
+        WHERE idp.idpieza IN ({ph}) AND p.fechapedido IS NOT NULL
+        GROUP BY Format(p.fechapedido, 'yyyy') ORDER BY Format(p.fechapedido, 'yyyy')
+        """,
+        ids,
+    )
 
-        # Annual devoluciones from ItemDevolución via PesosDePiezas (with kg)
-        dev_rows = conn.execute(
-            f"SELECT CAST(id.año AS TEXT) as año, "
-            f"COALESCE(SUM(id.\"cantidaddevolución\"), 0) as devueltas, "
-            f"ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN id.\"cantidaddevolución\" * np.pesoestablecido ELSE 0 END), 1) as kg_devueltas "
-            f"FROM \"ItemDevolución\" id "
-            f"JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza "
-            f"JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id "
-            f"WHERE pp.nombredepiezasid_ IN ({ph}) "
-            f"GROUP BY id.año ORDER BY id.año",
-            ids,
-        ).fetchall()
-        dev_map = {r["año"]: dict(r) for r in dev_rows}
-        ent_map = {r["año"]: r for r in ent_rows}
+    # Annual devoluciones from ItemDevolución via PesosDePiezas (with kg)
+    dev_rows = access_directo.ejecutar(
+        f"""
+        SELECT (id.año & '') as año,
+               IIF(SUM(id.[cantidaddevolución]) IS NULL, 0, SUM(id.[cantidaddevolución])) as devueltas,
+               ROUND(SUM(IIF(np.pesoestablecido > 0, id.[cantidaddevolución] * np.pesoestablecido, 0)), 1) as kg_devueltas
+        FROM ([ItemDevolución] id
+        INNER JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza)
+        INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
+        WHERE pp.nombredepiezasid_ IN ({ph})
+        GROUP BY id.año ORDER BY id.año
+        """,
+        ids,
+    )
+    dev_map = {r["año"]: dict(r) for r in dev_rows}
+    ent_map = {r["año"]: r for r in ent_rows}
 
-        all_years = sorted(set(ent_map) | set(dev_map))
-        anual = []
-        for año in all_years:
-            er = ent_map.get(año)
-            dv = dev_map.get(año, {})
-            dev = dv.get("devueltas", 0)
-            prod = er["producidas"] if er else 0
-            rech = er["rechazadas"] if er else 0
-            ent  = er["entregadas"] if er else 0
-            anual.append({
-                "año": año,
-                "producidas": prod,
-                "rechazadas": rech,
-                "entregadas": ent,
-                "devueltas":  dev,
-                "kg_entregadas": er["kg_entregadas"] if er else 0.0,
-                "kg_rechazadas": er["kg_rechazadas"] if er else 0.0,
-                "kg_producidas": er["kg_producidas"] if er else 0.0,
-                "kg_devueltas":  dv.get("kg_devueltas", 0.0),
-                "pct_rechazo":    round(rech / prod * 100, 2) if prod else 0,
-                "pct_devolucion": round(dev  / ent  * 100, 2) if ent  else 0,
-            })
+    all_years = sorted(set(ent_map) | set(dev_map))
+    anual = []
+    for año in all_years:
+        er = ent_map.get(año)
+        dv = dev_map.get(año, {})
+        dev = dv.get("devueltas", 0)
+        prod = er["producidas"] if er else 0
+        rech = er["rechazadas"] if er else 0
+        ent  = er["entregadas"] if er else 0
+        anual.append({
+            "año": año,
+            "producidas": prod,
+            "rechazadas": rech,
+            "entregadas": ent,
+            "devueltas":  dev,
+            "kg_entregadas": er["kg_entregadas"] if er else 0.0,
+            "kg_rechazadas": er["kg_rechazadas"] if er else 0.0,
+            "kg_producidas": er["kg_producidas"] if er else 0.0,
+            "kg_devueltas":  dv.get("kg_devueltas", 0.0),
+            "pct_rechazo":    round(rech / prod * 100, 2) if prod else 0,
+            "pct_devolucion": round(dev  / ent  * 100, 2) if ent  else 0,
+        })
 
-        mensual_rows = conn.execute(
-            f"SELECT strftime('%Y', p.fechapedido) AS año, "
-            f"CAST(strftime('%m', p.fechapedido) AS INTEGER) AS mes, "
-            f"COALESCE(SUM(t.cantidadentregada), 0) AS entregadas, "
-            f"COALESCE(SUM(t.cantidadrechazada), 0) AS rechazadas, "
-            f"ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadentregada * np.pesoestablecido ELSE 0 END), 1) AS kg_entregadas, "
-            f"ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadrechazada * np.pesoestablecido ELSE 0 END), 1) AS kg_rechazadas "
-            f"FROM Trabajos t "
-            f"JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido "
-            f"JOIN Pedidos p ON idp.idpedido = p.idpedido "
-            f"LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id "
-            f"WHERE idp.idpieza IN ({ph}) AND p.fechapedido IS NOT NULL "
-            f"GROUP BY año, mes ORDER BY año, mes",
-            ids,
-        ).fetchall()
+    mensual_rows = access_directo.ejecutar(
+        f"""
+        SELECT Format(p.fechapedido, 'yyyy') AS año,
+               Month(p.fechapedido) AS mes,
+               IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) AS entregadas,
+               IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada)) AS rechazadas,
+               ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadentregada * np.pesoestablecido, 0)), 1) AS kg_entregadas,
+               ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadrechazada * np.pesoestablecido, 0)), 1) AS kg_rechazadas
+        FROM ((Trabajos t
+        INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+        INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
+        LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id
+        WHERE idp.idpieza IN ({ph}) AND p.fechapedido IS NOT NULL
+        GROUP BY Format(p.fechapedido, 'yyyy'), Month(p.fechapedido)
+        ORDER BY Format(p.fechapedido, 'yyyy'), Month(p.fechapedido)
+        """,
+        ids,
+    )
 
-        return {
-            "piezas": [dict(r) for r in piezas_rows],
-            "anual": anual,
-            "mensual": [dict(r) for r in mensual_rows],
-        }
-    finally:
-        conn.close()
+    return {
+        "piezas": [dict(r) for r in piezas_rows],
+        "anual": anual,
+        "mensual": [dict(r) for r in mensual_rows],
+    }
+
+
+def _coladas_fecha_access() -> str:
+    return """(
+        SELECT Format(códfundición, '000000') AS cf, Min(fecha) AS fecha
+        FROM FundiciónPorFecha
+        GROUP BY Format(códfundición, '000000')
+    )"""
+
+
+# Equivalente de strftime('%W'): la primera semana empieza el primer lunes.
+_SEMANA_LUNES_ACCESS = (
+    "Int((DateDiff('d', DateSerial(Year(fpf.fecha), 1, 1), fpf.fecha)"
+    " + 8 - Weekday(fpf.fecha, 2)) / 7)"
+)
 
 
 @app.get("/api/analytics/evolucion_mensual")
 def analytics_evolucion_mensual(meses: int = Query(default=24, ge=3, le=60)):
-    conn = get_db()
-    try:
-        # Count-based monthly aggregation — grouped by production date (FundiciónPorFecha)
-        count_rows = conn.execute("""
-            SELECT strftime('%Y-%m', fpf.fecha) as mes,
-                   COALESCE(SUM(t.cantidadproducida), 0)  as producidas,
-                   COALESCE(SUM(t.cantidadrechazada), 0)  as rechazadas,
-                   COALESCE(SUM(t.cantidadreparada),  0)  as reparadas,
-                   COALESCE(SUM(t.cantidadaprobada),  0)  as aprobadas,
-                   COALESCE(SUM(t.cantidadentregada), 0)  as entregadas
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            WHERE fpf.fecha IS NOT NULL
-              AND t.códfundición IS NOT NULL
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-            GROUP BY mes
-            ORDER BY mes DESC
-            LIMIT ?
-        """, (meses,)).fetchall()
+    # Count-based monthly aggregation — grouped by production date (FundiciónPorFecha)
+    count_rows = access_directo.ejecutar(f"""
+        SELECT TOP {meses} Format(fpf.fecha, 'yyyy-mm') as mes,
+               IIF(SUM(t.cantidadproducida) IS NULL, 0, SUM(t.cantidadproducida))  as producidas,
+               IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada))  as rechazadas,
+               IIF(SUM(t.cantidadreparada) IS NULL, 0, SUM(t.cantidadreparada))  as reparadas,
+               IIF(SUM(t.cantidadaprobada) IS NULL, 0, SUM(t.cantidadaprobada))  as aprobadas,
+               IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada))  as entregadas
+        FROM Trabajos t
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000")
+        WHERE fpf.fecha IS NOT NULL
+          AND t.códfundición IS NOT NULL
+          AND Format(fpf.fecha, 'yyyy-mm') <= Format(Date(), 'yyyy-mm')
+        GROUP BY Format(fpf.fecha, 'yyyy-mm')
+        ORDER BY Format(fpf.fecha, 'yyyy-mm') DESC
+    """)
 
-        # Kg-based monthly aggregation — alineado con /api/analytics/kpis_dashboard
-        # (validado contra el reporte Access rptIndicadoresHistoricos):
-        #   sin coefcompl (Access no lo usa en ningún lado de este reporte),
-        #   kg_rechazados excluye "cantidad mal anotada" (errores de carga),
-        #   peso con el multiplicador (AD)/(TR) de _PESO_EFECTIVO_ADTR.
-        #   pieza: ÚltimoDePesoPieza (peso vigente actual) en vez del peso que
-        #   tenía la OT -- se mantiene como vista alternativa (coincide con
-        #   Excel Power Query), no es la que usa Access -- pero el multiplicador
-        #   (AD)/(TR) igual aplica (es del nombre de la pieza, no de qué fila
-        #   de PesosDePiezas se usó).
-        _peso_pieza_adtr = """
-            CASE WHEN np.nombrepieza LIKE '%(AD)' THEN COALESCE(ppv.pesopieza, pp.pesopieza) * 2
-                 WHEN np.nombrepieza LIKE '%(TR)' THEN COALESCE(ppv.pesopieza, pp.pesopieza) * 3
-                 ELSE COALESCE(ppv.pesopieza, pp.pesopieza) END
-        """
-        kg_rows = conn.execute(f"""
-            WITH peso_vigente AS (
-                SELECT nombredepiezasid_,
-                       MAX(códpieza) AS max_cod
-                FROM PesosDePiezas
-                WHERE cuentaasteríscos >= 0
-                GROUP BY nombredepiezasid_
-            )
-            SELECT strftime('%Y-%m', fpf.fecha) as mes,
-                   ROUND(SUM(t.cantidadaprobada  * ({_PESO_EFECTIVO_ADTR})), 2) as kg_aprobados,
-                   ROUND(SUM(t.cantidadrechazada * ({_PESO_EFECTIVO_ADTR}) * (CASE WHEN LOWER(sri.descripción)='cantidad mal anotada' THEN 0 ELSE 1 END)), 2) as kg_rechazados,
-                   ROUND(SUM(t.cantidadreparada  * ({_PESO_EFECTIVO_ADTR})), 2) as kg_reparados,
-                   ROUND(SUM(t.cantidadproducida * ({_PESO_EFECTIVO_ADTR})), 2) as kg_producidos,
-                   ROUND(SUM(t.cantidadaprobada  * ({_peso_pieza_adtr})), 2) as kg_aprobados_pieza,
-                   ROUND(SUM(t.cantidadrechazada * ({_peso_pieza_adtr}) * (CASE WHEN LOWER(sri.descripción)='cantidad mal anotada' THEN 0 ELSE 1 END)), 2) as kg_rechazados_pieza,
-                   ROUND(SUM(t.cantidadreparada  * ({_peso_pieza_adtr})), 2) as kg_reparados_pieza,
-                   ROUND(SUM(t.cantidadproducida * ({_peso_pieza_adtr})), 2) as kg_producidos_pieza
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza
-            JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            LEFT JOIN peso_vigente pv  ON pv.nombredepiezasid_ = np.id
-            LEFT JOIN PesosDePiezas ppv ON ppv.códpieza = pv.max_cod
-            LEFT JOIN "SoluciónRechazoInterno" sri ON sri.iditemtrabajo = t.iditemtrabajo
-            WHERE fpf.fecha IS NOT NULL
-              AND t.códfundición IS NOT NULL
-              AND t.idpesopieza IS NOT NULL
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-            GROUP BY mes
-            ORDER BY mes DESC
-            LIMIT ?
-        """, (meses,)).fetchall()
+    if not count_rows:
+        return {"meses": []}
 
-        # Todo el personal activo del mes (sin filtro de sector) -- confirmado
-        # contra Access: DSum("[HorasTrabajadas]","HorasPorFecha","[Fecha]=...")
-        # no filtra por sector, suma todas las horas cargadas ese día.
-        hs_rows = conn.execute("""
-            SELECT strftime('%Y-%m', hf.fecha) as mes,
-                   SUM(hf.horastrabajadas) as hs_trabajadas
-            FROM HorasPorFecha hf
-            WHERE hf.fecha IS NOT NULL
-              AND strftime('%Y-%m', hf.fecha) <= strftime('%Y-%m', 'now')
-            GROUP BY mes
-        """).fetchall()
-        hs_map = {r["mes"]: (r["hs_trabajadas"] or 0) for r in hs_rows}
+    # Kg-based monthly aggregation — alineado con /api/analytics/kpis_dashboard
+    # (validado contra el reporte Access rptIndicadoresHistoricos):
+    #   sin coefcompl (Access no lo usa en ningún lado de este reporte),
+    #   kg_rechazados excluye "cantidad mal anotada" (errores de carga),
+    #   peso con el multiplicador (AD)/(TR) de _PESO_EFECTIVO_ADTR_ACCESS.
+    #   pieza: ÚltimoDePesoPieza (peso vigente actual) en vez del peso que
+    #   tenía la OT -- se mantiene como vista alternativa (coincide con
+    #   Excel Power Query), no es la que usa Access -- pero el multiplicador
+    #   (AD)/(TR) igual aplica (es del nombre de la pieza, no de qué fila
+    #   de PesosDePiezas se usó).
+    _peso_pieza_adtr = """
+        IIF(np.nombrepieza LIKE '%(AD)', ppv.pesopieza * 2,
+            IIF(np.nombrepieza LIKE '%(TR)', ppv.pesopieza * 3, ppv.pesopieza))
+    """
+    kg_rows = access_directo.ejecutar(f"""
+        SELECT Format(fpf.fecha, 'yyyy-mm') as mes,
+               ROUND(SUM(t.cantidadaprobada  * ({_PESO_EFECTIVO_ADTR_ACCESS})), 2) as kg_aprobados,
+               ROUND(SUM(t.cantidadrechazada * ({_PESO_EFECTIVO_ADTR_ACCESS}) * (IIF(LCase(sri.descripción)='cantidad mal anotada', 0, 1))), 2) as kg_rechazados,
+               ROUND(SUM(t.cantidadreparada  * ({_PESO_EFECTIVO_ADTR_ACCESS})), 2) as kg_reparados,
+               ROUND(SUM(t.cantidadproducida * ({_PESO_EFECTIVO_ADTR_ACCESS})), 2) as kg_producidos,
+               ROUND(SUM(t.cantidadaprobada  * ({_peso_pieza_adtr})), 2) as kg_aprobados_pieza,
+               ROUND(SUM(t.cantidadrechazada * ({_peso_pieza_adtr}) * (IIF(LCase(sri.descripción)='cantidad mal anotada', 0, 1))), 2) as kg_rechazados_pieza,
+               ROUND(SUM(t.cantidadreparada  * ({_peso_pieza_adtr})), 2) as kg_reparados_pieza,
+               ROUND(SUM(t.cantidadproducida * ({_peso_pieza_adtr})), 2) as kg_producidos_pieza
+        FROM (((((Trabajos t
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        INNER JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza)
+        INNER JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_)
+        LEFT JOIN (SELECT nombredepiezasid_, Max(códpieza) AS max_cod FROM PesosDePiezas WHERE cuentaasteríscos >= 0 GROUP BY nombredepiezasid_) pv  ON pv.nombredepiezasid_ = np.id)
+        LEFT JOIN PesosDePiezas ppv ON ppv.códpieza = pv.max_cod)
+        LEFT JOIN [SoluciónRechazoInterno] sri ON sri.iditemtrabajo = t.iditemtrabajo
+        WHERE fpf.fecha IS NOT NULL
+          AND t.códfundición IS NOT NULL
+          AND t.idpesopieza IS NOT NULL
+          AND fpf.fecha >= CDate(?)
+          AND fpf.fecha < DateAdd('m', 1, DateSerial(Year(Date()), Month(Date()), 1))
+        GROUP BY Format(fpf.fecha, 'yyyy-mm')
+        ORDER BY Format(fpf.fecha, 'yyyy-mm') DESC
+    """, [count_rows[-1]["mes"] + "-01"])
 
-        # Devoluciones: ItemDevolución only has año+semana, no date column.
-        # Fetch grouped by (año, semana) and convert to month in Python.
-        dev_raw = conn.execute("""
-            SELECT id.año, id.semana,
-                   COALESCE(SUM(id."cantidaddevolución"), 0) as devueltas,
-                   COALESCE(ROUND(SUM(id."cantidaddevolución" * pp.pesopieza * COALESCE(np.coefcompl, 1)), 2), 0) as kg_devueltos
-            FROM "ItemDevolución" id
-            LEFT JOIN PesosDePiezas pp ON pp.códpieza = id.códpieza
-            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            GROUP BY id.año, id.semana
-        """).fetchall()
+    # Todo el personal activo del mes (sin filtro de sector) -- confirmado
+    # contra Access: DSum("[HorasTrabajadas]","HorasPorFecha","[Fecha]=...")
+    # no filtra por sector, suma todas las horas cargadas ese día.
+    hs_rows = access_directo.ejecutar("""
+        SELECT Format(hf.fecha, 'yyyy-mm') as mes,
+               SUM(hf.horastrabajadas) as hs_trabajadas
+        FROM HorasPorFecha hf
+        WHERE hf.fecha IS NOT NULL
+          AND Format(hf.fecha, 'yyyy-mm') <= Format(Date(), 'yyyy-mm')
+        GROUP BY Format(hf.fecha, 'yyyy-mm')
+    """)
+    hs_map = {r["mes"]: (r["hs_trabajadas"] or 0) for r in hs_rows}
 
-        dev_map: dict = {}
-        for dv in dev_raw:
-            try:
-                m = _week_to_month(int(dv["año"]), int(dv["semana"]))
-            except Exception:
-                continue
-            if m not in dev_map:
-                dev_map[m] = {"devueltas": 0, "kg_devueltos": 0.0}
-            dev_map[m]["devueltas"]   += dv["devueltas"]
-            dev_map[m]["kg_devueltos"] += dv["kg_devueltos"] or 0.0
+    # Devoluciones: ItemDevolución only has año+semana, no date column.
+    # Fetch grouped by (año, semana) and convert to month in Python.
+    dev_raw = access_directo.ejecutar("""
+        SELECT id.año, id.semana,
+               IIF(SUM(id.[cantidaddevolución]) IS NULL, 0, SUM(id.[cantidaddevolución])) as devueltas,
+               IIF(ROUND(SUM(id.[cantidaddevolución] * pp.pesopieza * IIF(np.coefcompl IS NULL, 1, np.coefcompl)), 2) IS NULL, 0, ROUND(SUM(id.[cantidaddevolución] * pp.pesopieza * IIF(np.coefcompl IS NULL, 1, np.coefcompl)), 2)) as kg_devueltos
+        FROM ([ItemDevolución] id
+        LEFT JOIN PesosDePiezas pp ON pp.códpieza = id.códpieza)
+        LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
+        GROUP BY id.año, id.semana
+    """)
 
-        kg_map = {r["mes"]: r for r in kg_rows}
+    dev_map: dict = {}
+    for dv in dev_raw:
+        try:
+            m = _week_to_month(int(dv["año"]), int(dv["semana"]))
+        except Exception:
+            continue
+        if m not in dev_map:
+            dev_map[m] = {"devueltas": 0, "kg_devueltos": 0.0}
+        dev_map[m]["devueltas"]   += dv["devueltas"]
+        dev_map[m]["kg_devueltos"] += dv["kg_devueltos"] or 0.0
 
-        meses_data = []
-        for r in reversed(count_rows):
-            mes  = r["mes"]
-            kg   = kg_map.get(mes)
-            dv   = dev_map.get(mes, {"devueltas": 0, "kg_devueltos": 0.0})
-            hs   = hs_map.get(mes, 0)
-            prod = r["producidas"]
-            rech = r["rechazadas"]
-            rep  = r["reparadas"]
-            apro = r["aprobadas"]
-            ent  = r["entregadas"]
-            devueltas    = dv["devueltas"]
-            kg_devueltos = round(dv["kg_devueltos"], 2)
-            kg_a   = kg["kg_aprobados"]        if kg else None
-            kg_r   = kg["kg_rechazados"]       if kg else None
-            kg_rp  = kg["kg_reparados"]        if kg else None
-            kg_p   = kg["kg_producidos"]       if kg else None
-            kg_a_pz  = kg["kg_aprobados_pieza"]  if kg else None
-            kg_r_pz  = kg["kg_rechazados_pieza"] if kg else None
-            kg_rp_pz = kg["kg_reparados_pieza"]  if kg else None
-            kg_p_pz  = kg["kg_producidos_pieza"] if kg else None
-            meses_data.append({
-                "mes":            mes,
-                "producidas":     prod,
-                "rechazadas":     rech,
-                "reparadas":      rep,
-                "aprobadas":      apro,
-                "entregadas":     ent,
-                "devueltas":      devueltas,
-                "hs_trabajadas":  hs,
-                "pct_scrap":      round(rech / prod * 100, 2) if prod else 0,
-                "pct_reparacion": round(rep  / apro * 100, 2) if apro else 0,
-                "pct_devolucion": round(devueltas / ent * 100, 2) if ent else 0,
-                # peso que tenía la OT (igual que kpi_productividad/kpi_rechazo de kpis_dashboard)
-                "kg_aprobados":   kg_a,
-                "kg_rechazados":  kg_r,
-                "kg_reparados":   kg_rp,
-                "kg_producidos":  kg_p,
-                "kg_devueltos":   kg_devueltos if (kg_a is not None) else None,
-                "pct_scrap_kg":   round(kg_r  / (kg_a + kg_r) * 100, 2) if (kg_a is not None and kg_r is not None and (kg_a + kg_r) > 0) else None,
-                "pct_rep_kg":     round(kg_rp / kg_a * 100, 2) if (kg_a and kg_a > 0) else None,
-                "pct_devol_kg":   round(kg_devueltos / kg_a * 100, 2) if (kg_a and kg_a > 0) else None,
-                "productividad":  round(kg_a / hs, 2) if (kg_a and hs and hs > 0) else None,
-                "scrap_hs":       round(kg_r  / hs, 2) if (kg_r  is not None and hs and hs > 0) else None,
-                "devol_hs":       round(kg_devueltos / hs, 2) if (kg_devueltos is not None and hs and hs > 0) else None,
-                # pieza = ÚltimoDePesoPieza (peso vigente) en vez del peso que tenía la OT -- coincide con Excel
-                "kg_aprobados_pieza":   kg_a_pz,
-                "kg_rechazados_pieza":  kg_r_pz,
-                "kg_reparados_pieza":   kg_rp_pz,
-                "kg_producidos_pieza":  kg_p_pz,
-                "kg_devueltos_pieza":   kg_devueltos if (kg_a_pz is not None) else None,
-                "pct_scrap_kg_pieza":   round(kg_r_pz / (kg_a_pz + kg_r_pz) * 100, 2) if (kg_a_pz is not None and kg_r_pz is not None and (kg_a_pz + kg_r_pz) > 0) else None,
-                "pct_rep_kg_pieza":     round(kg_rp_pz / kg_a_pz * 100, 2) if (kg_a_pz and kg_a_pz > 0) else None,
-                "productividad_pieza":  round(kg_a_pz / hs, 2) if (kg_a_pz and hs and hs > 0) else None,
-            })
+    kg_map = {r["mes"]: r for r in kg_rows}
 
-        return {"meses": meses_data}
-    finally:
-        conn.close()
+    meses_data = []
+    for r in reversed(count_rows):
+        mes  = r["mes"]
+        kg   = kg_map.get(mes)
+        dv   = dev_map.get(mes, {"devueltas": 0, "kg_devueltos": 0.0})
+        hs   = hs_map.get(mes, 0)
+        prod = r["producidas"]
+        rech = r["rechazadas"]
+        rep  = r["reparadas"]
+        apro = r["aprobadas"]
+        ent  = r["entregadas"]
+        devueltas    = dv["devueltas"]
+        kg_devueltos = round(dv["kg_devueltos"], 2)
+        kg_a   = kg["kg_aprobados"]        if kg else None
+        kg_r   = kg["kg_rechazados"]       if kg else None
+        kg_rp  = kg["kg_reparados"]        if kg else None
+        kg_p   = kg["kg_producidos"]       if kg else None
+        kg_a_pz  = kg["kg_aprobados_pieza"]  if kg else None
+        kg_r_pz  = kg["kg_rechazados_pieza"] if kg else None
+        kg_rp_pz = kg["kg_reparados_pieza"]  if kg else None
+        kg_p_pz  = kg["kg_producidos_pieza"] if kg else None
+        meses_data.append({
+            "mes":            mes,
+            "producidas":     prod,
+            "rechazadas":     rech,
+            "reparadas":      rep,
+            "aprobadas":      apro,
+            "entregadas":     ent,
+            "devueltas":      devueltas,
+            "hs_trabajadas":  hs,
+            "pct_scrap":      round(rech / prod * 100, 2) if prod else 0,
+            "pct_reparacion": round(rep  / apro * 100, 2) if apro else 0,
+            "pct_devolucion": round(devueltas / ent * 100, 2) if ent else 0,
+            # peso que tenía la OT (igual que kpi_productividad/kpi_rechazo de kpis_dashboard)
+            "kg_aprobados":   kg_a,
+            "kg_rechazados":  kg_r,
+            "kg_reparados":   kg_rp,
+            "kg_producidos":  kg_p,
+            "kg_devueltos":   kg_devueltos if (kg_a is not None) else None,
+            "pct_scrap_kg":   round(kg_r  / (kg_a + kg_r) * 100, 2) if (kg_a is not None and kg_r is not None and (kg_a + kg_r) > 0) else None,
+            "pct_rep_kg":     round(kg_rp / kg_a * 100, 2) if (kg_a and kg_a > 0) else None,
+            "pct_devol_kg":   round(kg_devueltos / kg_a * 100, 2) if (kg_a and kg_a > 0) else None,
+            "productividad":  round(kg_a / hs, 2) if (kg_a and hs and hs > 0) else None,
+            "scrap_hs":       round(kg_r  / hs, 2) if (kg_r  is not None and hs and hs > 0) else None,
+            "devol_hs":       round(kg_devueltos / hs, 2) if (kg_devueltos is not None and hs and hs > 0) else None,
+            # pieza = ÚltimoDePesoPieza (peso vigente) en vez del peso que tenía la OT -- coincide con Excel
+            "kg_aprobados_pieza":   kg_a_pz,
+            "kg_rechazados_pieza":  kg_r_pz,
+            "kg_reparados_pieza":   kg_rp_pz,
+            "kg_producidos_pieza":  kg_p_pz,
+            "kg_devueltos_pieza":   kg_devueltos if (kg_a_pz is not None) else None,
+            "pct_scrap_kg_pieza":   round(kg_r_pz / (kg_a_pz + kg_r_pz) * 100, 2) if (kg_a_pz is not None and kg_r_pz is not None and (kg_a_pz + kg_r_pz) > 0) else None,
+            "pct_rep_kg_pieza":     round(kg_rp_pz / kg_a_pz * 100, 2) if (kg_a_pz and kg_a_pz > 0) else None,
+            "productividad_pieza":  round(kg_a_pz / hs, 2) if (kg_a_pz and hs and hs > 0) else None,
+        })
+
+    return {"meses": meses_data}
 
 
-_PUNTAJE_ENTREGA_CASE = """
-    CASE
-      WHEN diferencia <= -10.5 THEN 6
-      WHEN diferencia <= 1     THEN 10
-      WHEN diferencia <= 2     THEN 9.5
-      WHEN diferencia <= 3     THEN 9
-      WHEN diferencia <= 4     THEN 8.5
-      WHEN diferencia <= 5     THEN 8
-      WHEN diferencia <= 6     THEN 7.5
-      WHEN diferencia <= 7     THEN 7
-      WHEN diferencia <= 10.5  THEN 6
-      WHEN diferencia <= 14    THEN 5
-      WHEN diferencia <= 17.5  THEN 4
-      WHEN diferencia <= 21    THEN 3
-      WHEN diferencia <= 24.5  THEN 2
-      WHEN diferencia <= 28    THEN 1
-      ELSE 0
-    END
-"""
+_PUNTAJE_ENTREGA = (
+    (-10.5, 6), (1, 10), (2, 9.5), (3, 9), (4, 8.5), (5, 8), (6, 7.5),
+    (7, 7), (10.5, 6), (14, 5), (17.5, 4), (21, 3), (24.5, 2), (28, 1),
+)
+
 
 # Copia literal de las 13 filas del "Tablero de Comando" ISO 9001 de la empresa
 # (Downloads\\Tablero de Comando_2024_2026.xlsx, hoja "2026", filas 8-20) -- proceso,
@@ -4567,7 +5263,7 @@ _KPI_INFO = [
 ]
 
 
-def _kpis_periodo_mensual(conn: sqlite3.Connection, fecha_desde: str, fecha_hasta: str) -> dict[str, dict]:
+def _kpis_periodo_mensual(fecha_desde: str, fecha_hasta: str) -> dict[str, dict]:
     """Totales crudos por mes (YYYY-MM) para todo lo que alimenta _KPI_INFO,
     en el rango [fecha_desde, fecha_hasta). Cada valor es un dict con las
     sumas del mes -- los ratios se calculan después, tanto por mes como
@@ -4589,23 +5285,23 @@ def _kpis_periodo_mensual(conn: sqlite3.Connection, fecha_desde: str, fecha_hast
                 d[k] += v
         return d
 
-    base_rows = conn.execute(f"""
-        SELECT strftime('%Y-%m', fpf.fecha) as mes,
-               COALESCE(SUM(t.cantidadaprobada),  0) as aprobadas,
-               COALESCE(SUM(t.cantidadreparada),  0) as reparadas,
-               ROUND(SUM(t.cantidadaprobada  * ({_PESO_EFECTIVO_ADTR})), 2) as kg_aprobados,
-               ROUND(SUM(t.cantidadrechazada * ({_PESO_EFECTIVO_ADTR})
-                         * (CASE WHEN LOWER(sri.descripción) = 'cantidad mal anotada' THEN 0 ELSE 1 END)), 2) as kg_rechazados
-        FROM Trabajos t
-        JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-        JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza
-        LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-        LEFT JOIN "SoluciónRechazoInterno" sri ON sri.iditemtrabajo = t.iditemtrabajo
-        WHERE fpf.fecha >= ? AND fpf.fecha < ?
+    base_rows = access_directo.ejecutar(f"""
+        SELECT Format(fpf.fecha, 'yyyy-mm') as mes,
+               IIF(SUM(t.cantidadaprobada) IS NULL, 0, SUM(t.cantidadaprobada)) as aprobadas,
+               IIF(SUM(t.cantidadreparada) IS NULL, 0, SUM(t.cantidadreparada)) as reparadas,
+               ROUND(SUM(t.cantidadaprobada  * ({_PESO_EFECTIVO_ADTR_ACCESS})), 2) as kg_aprobados,
+               ROUND(SUM(t.cantidadrechazada * ({_PESO_EFECTIVO_ADTR_ACCESS})
+                         * (IIF(LCase(sri.descripción) = 'cantidad mal anotada', 0, 1))), 2) as kg_rechazados
+        FROM (((Trabajos t
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        INNER JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza)
+        LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_)
+        LEFT JOIN [SoluciónRechazoInterno] sri ON sri.iditemtrabajo = t.iditemtrabajo
+        WHERE fpf.fecha >= CDate(?) AND fpf.fecha < CDate(?)
           AND t.códfundición IS NOT NULL
           AND t.idpesopieza IS NOT NULL
-        GROUP BY mes
-    """, (fecha_desde, fecha_hasta)).fetchall()
+        GROUP BY Format(fpf.fecha, 'yyyy-mm')
+    """, (fecha_desde, fecha_hasta))
     for r in base_rows:
         _acc(r["mes"], kg_aprobados=r["kg_aprobados"] or 0.0, kg_rechazados=r["kg_rechazados"] or 0.0,
              reparadas=r["reparadas"] or 0, aprobadas=r["aprobadas"] or 0)
@@ -4614,23 +5310,23 @@ def _kpis_periodo_mensual(conn: sqlite3.Connection, fecha_desde: str, fecha_hast
     # confirmado con el usuario después de probar que restringir a
     # moldeadores (por sector o por responsables de OT fundidas) alejaba el
     # resultado del de la tabla original en vez de acercarlo.
-    for r in conn.execute("""
-        SELECT strftime('%Y-%m', fecha) as mes, SUM(horastrabajadas) as hs
-        FROM HorasPorFecha WHERE fecha >= ? AND fecha < ? GROUP BY mes
-    """, (fecha_desde, fecha_hasta)).fetchall():
+    for r in access_directo.ejecutar("""
+        SELECT Format(fecha, 'yyyy-mm') as mes, SUM(horastrabajadas) as hs
+        FROM HorasPorFecha WHERE fecha >= CDate(?) AND fecha < CDate(?) GROUP BY Format(fecha, 'yyyy-mm')
+    """, (fecha_desde, fecha_hasta)):
         _acc(r["mes"], hs_trabajadas=r["hs"] or 0.0)
 
     # Devueltas: ItemDevolución solo guarda año+semana, se aproxima a mes con
     # _week_to_month. None (no 0.0) cuando el mes no tiene ninguna fila --
     # Access hace lo mismo (DSum sin filas da Null, y Null propaga a través
     # de la fórmula, dejando RelDev en blanco ese mes, no en 0%).
-    for dv in conn.execute(f"""
-        SELECT id.año, id.semana, ROUND(SUM(id."cantidaddevolución" * ({_PESO_EFECTIVO_ADTR})), 2) as kg_devueltos
-        FROM "ItemDevolución" id
-        JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza
-        JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
+    for dv in access_directo.ejecutar(f"""
+        SELECT id.año, id.semana, ROUND(SUM(id.[cantidaddevolución] * ({_PESO_EFECTIVO_ADTR_ACCESS})), 2) as kg_devueltos
+        FROM ([ItemDevolución] id
+        INNER JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza)
+        INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
         GROUP BY id.año, id.semana
-    """).fetchall():
+    """):
         try:
             ym = _week_to_month(int(dv["año"]), int(dv["semana"]))
         except Exception:
@@ -4644,50 +5340,55 @@ def _kpis_periodo_mensual(conn: sqlite3.Connection, fecha_desde: str, fecha_hast
     # diferencia = FechaCargaOT - FechaPrevista, en días; agrupado por mes de
     # FechaRemito (cuándo salió la entrega). Excluye remitos/clientes/
     # responsables de prueba, igual que la query real de Access.
-    for r in conn.execute(f"""
-        WITH base AS (
-            SELECT strftime('%Y-%m', r.fecharemito) as mes,
-                   (julianday(t.fechacargaot) - julianday(t.fechaprevista)) as diferencia,
-                   id.cantidad as cantidad
-            FROM Clientes c
-            JOIN Pedidos p ON c.códigocliente = p.códigocliente
-            JOIN Remitos r ON c.códigocliente = r.códigocliente
-            JOIN ItemDetallePedido idp ON p.idpedido = idp.idpedido
-            JOIN Trabajos t ON idp.iditempedido = t.iditempedido
-            JOIN ItemDetalle id ON t.iditemtrabajo = id.iditemtrabajo AND r.idnroremito = id.idnroremito
+    for r in access_directo.ejecutar("""
+        SELECT base.mes, base.diferencia,
+               SUM(base.cantidad) AS cantidad
+        FROM (
+            SELECT Format(r.fecharemito, 'yyyy-mm') AS mes,
+                   CDbl(t.fechacargaot) - CDbl(t.fechaprevista) AS diferencia,
+                   id.cantidad AS cantidad
+            FROM ((((ItemDetalle id
+                INNER JOIN Remitos r ON r.idnroremito = id.idnroremito)
+                INNER JOIN Trabajos t ON t.iditemtrabajo = id.iditemtrabajo)
+                INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+                INNER JOIN Pedidos p ON p.idpedido = idp.idpedido)
+                INNER JOIN Clientes c ON c.códigocliente = p.códigocliente
             WHERE r.idnroremito > 10000 AND r.idnroremito < 90000
               AND t.fechacargaot IS NOT NULL AND t.fechaprevista IS NOT NULL
-              AND r.fecharemito >= '2018-12-01'
+              AND r.fecharemito >= #2018-12-01#
+              AND r.fecharemito >= CDate(?) AND r.fecharemito < CDate(?)
+              AND r.códigocliente = c.códigocliente
               AND r.códigocliente NOT IN ('BE','BA3','BO1','TE4')
               AND t.códigoresponsable1 NOT IN (-90,-91,-92,-93,-94)
-        )
-        SELECT mes, SUM({_PUNTAJE_ENTREGA_CASE} * cantidad) as puntaje, SUM(cantidad) as cantidad
-        FROM base WHERE mes >= ? AND mes < ? GROUP BY mes
-    """, (fecha_desde[:7], fecha_hasta[:7])).fetchall():
-        _acc(r["mes"], entregas_puntaje=r["puntaje"] or 0.0, entregas_cantidad=r["cantidad"] or 0.0)
+        ) base
+        GROUP BY base.mes, base.diferencia
+    """, (fecha_desde, fecha_hasta)):
+        cantidad = r["cantidad"] or 0
+        puntos = next((p for limite, p in _PUNTAJE_ENTREGA if r["diferencia"] <= limite), 0)
+        _acc(r["mes"], entregas_puntaje=puntos * cantidad, entregas_cantidad=cantidad)
 
     # Reclamos de clientes principales: Documentos.idtipodoc=4 = "Informe
     # Reclamo Cliente" (IRC) -- catálogo TiposDocumento, confirmado con
     # COM automation sobre Indicadores.accdb. "Principales" = mismos 10
     # clientes que ya usa /api/analytics/overview (top por entregadas,
     # últimos ~2 años), para no inventar un segundo criterio.
-    top_clientes = [r["codigo"] for r in conn.execute("""
-        SELECT p.códigocliente as codigo, COALESCE(SUM(t.cantidadentregada),0) as entregadas
-        FROM Trabajos t
-        JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-        JOIN Pedidos p ON idp.idpedido = p.idpedido
-        WHERE p.fechapedido >= date('now', '-2 years') AND t.cantidadentregada > 0
-        GROUP BY p.códigocliente ORDER BY entregadas DESC LIMIT 10
-    """).fetchall()]
+    top_clientes = [r["codigo"] for r in access_directo.ejecutar("""
+        SELECT TOP 10 p.códigocliente as codigo, IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) as entregadas
+        FROM (Trabajos t
+        INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+        INNER JOIN Pedidos p ON idp.idpedido = p.idpedido
+        WHERE p.fechapedido >= DateAdd('yyyy', -2, Date()) AND t.cantidadentregada > 0
+        GROUP BY p.códigocliente ORDER BY SUM(t.cantidadentregada) DESC, p.códigocliente
+    """)]
     if top_clientes:
         qs = ",".join("?" * len(top_clientes))
-        for r in conn.execute(f"""
-            SELECT strftime('%Y-%m', "fechaemisión") as mes, COUNT(*) as n
+        for r in access_directo.ejecutar(f"""
+            SELECT Format([fechaemisión], 'yyyy-mm') as mes, COUNT(*) as n
             FROM Documentos
             WHERE idtipodoc = 4 AND códigocliente IN ({qs})
-              AND "fechaemisión" >= ? AND "fechaemisión" < ?
-            GROUP BY mes
-        """, (*top_clientes, fecha_desde, fecha_hasta)).fetchall():
+              AND [fechaemisión] >= CDate(?) AND [fechaemisión] < CDate(?)
+            GROUP BY Format([fechaemisión], 'yyyy-mm')
+        """, (*top_clientes, fecha_desde, fecha_hasta)):
             _acc(r["mes"], reclamos_principales=r["n"] or 0)
 
     return meses
@@ -4749,325 +5450,304 @@ def analytics_kpis_dashboard(anio: int = Query(default=None, ge=2000, le=2100)):
     reclamos_principales coinciden exacto en todos los meses probados."""
     año_actual = anio or datetime.now().year
     año_anterior = año_actual - 1
-    conn = get_db()
-    try:
-        datos = _kpis_periodo_mensual(conn, f"{año_anterior}-01-01", f"{año_actual + 1}-01-01")
+    datos = _kpis_periodo_mensual(f"{año_anterior}-01-01", f"{año_actual + 1}-01-01")
 
-        _acc_keys = ("kg_aprobados", "kg_rechazados", "hs_trabajadas", "reparadas", "aprobadas",
-                     "kg_devueltos", "entregas_puntaje", "entregas_cantidad", "reclamos_principales")
+    _acc_keys = ("kg_aprobados", "kg_rechazados", "hs_trabajadas", "reparadas", "aprobadas",
+                 "kg_devueltos", "entregas_puntaje", "entregas_cantidad", "reclamos_principales")
 
-        def _acc_cero() -> dict:
-            return {k: (None if k == "kg_devueltos" else 0.0) for k in _acc_keys}
+    def _acc_cero() -> dict:
+        return {k: (None if k == "kg_devueltos" else 0.0) for k in _acc_keys}
 
-        def _acc_sumar(destino: dict, fuente: dict) -> None:
-            for k, v in fuente.items():
-                if v is None:
-                    continue
-                if k == "kg_devueltos":
-                    destino[k] = (destino[k] or 0.0) + v
-                else:
-                    destino[k] += v
+    def _acc_sumar(destino: dict, fuente: dict) -> None:
+        for k, v in fuente.items():
+            if v is None:
+                continue
+            if k == "kg_devueltos":
+                destino[k] = (destino[k] or 0.0) + v
+            else:
+                destino[k] += v
 
-        meses = [f"{año_actual}-{m:02d}" for m in range(1, 13)]
-        acc_actual = _acc_cero()
-        acc_anterior = _acc_cero()
-        valores_por_mes: dict[str, dict] = {}
-        for mes in meses:
-            m = datos.get(mes)
-            valores_por_mes[mes] = _kpis_calcular(m) if m else _kpis_calcular(_acc_cero())
-            if m:
-                _acc_sumar(acc_actual, m)
-        for mes_ant, m in datos.items():
-            if mes_ant.startswith(f"{año_anterior}-"):
-                _acc_sumar(acc_anterior, m)
+    meses = [f"{año_actual}-{m:02d}" for m in range(1, 13)]
+    acc_actual = _acc_cero()
+    acc_anterior = _acc_cero()
+    valores_por_mes: dict[str, dict] = {}
+    for mes in meses:
+        m = datos.get(mes)
+        valores_por_mes[mes] = _kpis_calcular(m) if m else _kpis_calcular(_acc_cero())
+        if m:
+            _acc_sumar(acc_actual, m)
+    for mes_ant, m in datos.items():
+        if mes_ant.startswith(f"{año_anterior}-"):
+            _acc_sumar(acc_anterior, m)
 
-        promedio_actual = _kpis_calcular(acc_actual)
-        logro_anterior = _kpis_calcular(acc_anterior)
+    promedio_actual = _kpis_calcular(acc_actual)
+    logro_anterior = _kpis_calcular(acc_anterior)
 
-        indicadores = []
-        for info in _KPI_INFO:
-            clave = info["clave"]
-            indicadores.append({
-                **info,
-                "implementado": clave is not None,
-                "logro_anterior": logro_anterior[clave] if clave else None,
-                "valores": [valores_por_mes[mes][clave] for mes in meses] if clave else [None] * 12,
-                "promedio_anual": promedio_actual[clave] if clave else None,
-            })
+    indicadores = []
+    for info in _KPI_INFO:
+        clave = info["clave"]
+        indicadores.append({
+            **info,
+            "implementado": clave is not None,
+            "logro_anterior": logro_anterior[clave] if clave else None,
+            "valores": [valores_por_mes[mes][clave] for mes in meses] if clave else [None] * 12,
+            "promedio_anual": promedio_actual[clave] if clave else None,
+        })
 
-        return {
-            "año_actual": año_actual, "año_anterior": año_anterior,
-            "meses": meses, "indicadores": indicadores,
-        }
-    finally:
-        conn.close()
+    return {
+        "año_actual": año_actual, "año_anterior": año_anterior,
+        "meses": meses, "indicadores": indicadores,
+    }
 
 
 @app.get("/api/analytics/semanal")
 def analytics_semanal(semanas: int = Query(default=12, ge=4, le=52)):
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT strftime('%Y', fpf.fecha)                      as anio,
-                   CAST(strftime('%W', fpf.fecha) AS INTEGER)     as semana,
-                   MIN(substr(fpf.fecha, 1, 10))                  as fecha_inicio,
-                   COALESCE(SUM(t.cantidadproducida), 0)          as producidas,
-                   COALESCE(SUM(t.cantidadrechazada), 0)          as rechazadas,
-                   COALESCE(SUM(t.cantidadreparada),  0)          as reparadas,
-                   COALESCE(SUM(t.cantidadaprobada),  0)          as aprobadas,
-                   ROUND(SUM(t.cantidadaprobada * pp.pesopieza * COALESCE(np.coefcompl, 1)), 1) as kg_aprobados
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            LEFT JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza
-            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            WHERE fpf.fecha IS NOT NULL
-              AND t.códfundición IS NOT NULL
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-            GROUP BY anio, semana
-            ORDER BY anio DESC, semana DESC
-            LIMIT ?
-        """, (semanas,)).fetchall()
-        result = []
-        for r in reversed(list(rows)):
-            prod = r["producidas"] or 0
-            rech = r["rechazadas"] or 0
-            result.append({
-                "anio":         r["anio"],
-                "semana":       r["semana"],
-                "label":        _sem_label(r["fecha_inicio"]),
-                "fecha_inicio": r["fecha_inicio"],
-                "producidas":   prod,
-                "rechazadas":   rech,
-                "reparadas":    r["reparadas"] or 0,
-                "aprobadas":    r["aprobadas"] or 0,
-                "kg_aprobados": r["kg_aprobados"],
-                "pct_scrap":    round(rech / prod * 100, 2) if prod else 0,
-            })
-        return {"semanas": result}
-    finally:
-        conn.close()
+    rows = access_directo.ejecutar(f"""
+        SELECT TOP {semanas} Format(fpf.fecha, 'yyyy')                      as anio,
+               {_SEMANA_LUNES_ACCESS}     as semana,
+               Format(Min(fpf.fecha), 'yyyy-mm-dd')                  as fecha_inicio,
+               IIF(SUM(t.cantidadproducida) IS NULL, 0, SUM(t.cantidadproducida))          as producidas,
+               IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada))          as rechazadas,
+               IIF(SUM(t.cantidadreparada) IS NULL, 0, SUM(t.cantidadreparada))          as reparadas,
+               IIF(SUM(t.cantidadaprobada) IS NULL, 0, SUM(t.cantidadaprobada))          as aprobadas,
+               ROUND(SUM(t.cantidadaprobada * pp.pesopieza * IIF(np.coefcompl IS NULL, 1, np.coefcompl)), 1) as kg_aprobados
+        FROM ((Trabajos t
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        LEFT JOIN PesosDePiezas pp  ON pp.códpieza = t.idpesopieza)
+        LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
+        WHERE fpf.fecha IS NOT NULL
+          AND t.códfundición IS NOT NULL
+          AND Format(fpf.fecha, 'yyyy-mm') <= Format(Date(), 'yyyy-mm')
+        GROUP BY Format(fpf.fecha, 'yyyy'), {_SEMANA_LUNES_ACCESS}
+        ORDER BY Format(fpf.fecha, 'yyyy') DESC, {_SEMANA_LUNES_ACCESS} DESC
+    """)
+    result = []
+    for r in reversed(list(rows)):
+        prod = r["producidas"] or 0
+        rech = r["rechazadas"] or 0
+        result.append({
+            "anio":         r["anio"],
+            "semana":       r["semana"],
+            "label":        _sem_label(r["fecha_inicio"]),
+            "fecha_inicio": r["fecha_inicio"],
+            "producidas":   prod,
+            "rechazadas":   rech,
+            "reparadas":    r["reparadas"] or 0,
+            "aprobadas":    r["aprobadas"] or 0,
+            "kg_aprobados": r["kg_aprobados"],
+            "pct_scrap":    round(rech / prod * 100, 2) if prod else 0,
+        })
+    return {"semanas": result}
 
 
 @app.get("/api/analytics/top_defectos")
 def analytics_top_defectos(meses: int = Query(default=6, ge=3, le=12)):
     import datetime as _dt
-    conn = get_db()
-    try:
-        today = _dt.date.today()
-        mes_list = []
-        for i in range(meses, 0, -1):
-            m = today.month - i; y = today.year
-            while m <= 0: m += 12; y -= 1
-            mes_list.append(f"{y:04d}-{m:02d}")
-        mes_set = set(mes_list)
+    today = _dt.date.today()
+    mes_list = []
+    for i in range(meses, 0, -1):
+        m = today.month - i; y = today.year
+        while m <= 0: m += 12; y -= 1
+        mes_list.append(f"{y:04d}-{m:02d}")
+    mes_set = set(mes_list)
 
-        def _top5_per_month(rows, key):
-            from collections import defaultdict
-            cnt: dict = defaultdict(lambda: defaultdict(int))
-            for r in rows:
-                mes = r["mes"]
-                if mes not in mes_set: continue
-                val = r[key]
-                if not val or str(val).strip() in ('', '--', 'None'): continue
-                cnt[mes][val.strip()] += 1
-            result = []
-            for mes in mes_list:
-                items = sorted(cnt.get(mes, {}).items(), key=lambda x: -x[1])
-                top5 = items[:5]
-                otros = sum(v for _, v in items[5:])
-                result.append({
-                    "mes": mes,
-                    "top5": [{"nombre": n, "cant": c} for n, c in top5],
-                    "otros": otros,
-                })
-            return result
+    def _top5_per_month(rows, key):
+        from collections import defaultdict
+        cnt: dict = defaultdict(lambda: defaultdict(int))
+        for r in rows:
+            mes = r["mes"]
+            if mes not in mes_set: continue
+            val = r[key]
+            if not val or str(val).strip() in ('', '--', 'None'): continue
+            cnt[mes][val.strip()] += 1
+        result = []
+        for mes in mes_list:
+            items = sorted(cnt.get(mes, {}).items(), key=lambda x: -x[1])
+            top5 = items[:5]
+            otros = sum(v for _, v in items[5:])
+            result.append({
+                "mes": mes,
+                "top5": [{"nombre": n, "cant": c} for n, c in top5],
+                "otros": otros,
+            })
+        return result
 
-        rech_rows = conn.execute("""
-            SELECT strftime('%Y-%m', fpf.fecha) as mes,
-                   sri."Descripción" as defecto
-            FROM "SoluciónRechazoInterno" sri
-            JOIN Trabajos t ON t.iditemtrabajo = sri."IdItemTrabajo"
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            WHERE fpf.fecha IS NOT NULL
-              AND t.códfundición IS NOT NULL
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-        """).fetchall()
-
-        rep_rows = conn.execute("""
-            SELECT strftime('%Y-%m', fpf.fecha) as mes,
-                   sri."DescripciónRepar" as reparacion
-            FROM "SoluciónReparacionInterna" sri
-            JOIN Trabajos t ON t.iditemtrabajo = sri."IdItemTrabajo"
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            WHERE fpf.fecha IS NOT NULL
-              AND t.códfundición IS NOT NULL
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-        """).fetchall()
-
-        return {
-            "meses": mes_list,
-            "defectos":    _top5_per_month(rech_rows, "defecto"),
-            "reparaciones": _top5_per_month(rep_rows,  "reparacion"),
-        }
-    finally:
-        conn.close()
+    rech_rows = access_directo.ejecutar(f"""
+        SELECT Format(fpf.fecha, 'yyyy-mm') as mes,
+               sri.[Descripción] as defecto
+        FROM ([SoluciónRechazoInterno] sri
+        INNER JOIN Trabajos t ON t.iditemtrabajo = sri.[IdItemTrabajo])
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000")
+        WHERE fpf.fecha IS NOT NULL
+          AND t.códfundición IS NOT NULL
+          AND fpf.fecha >= CDate(?) AND fpf.fecha < CDate(?)
+    """, [mes_list[0] + "-01", today.replace(day=1).isoformat()])
+    rep_rows = access_directo.ejecutar(f"""
+        SELECT Format(fpf.fecha, 'yyyy-mm') as mes,
+               sri.[DescripciónRepar] as reparacion
+        FROM ([SoluciónReparacionInterna] sri
+        INNER JOIN Trabajos t ON t.iditemtrabajo = sri.[IdItemTrabajo])
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000")
+        WHERE fpf.fecha IS NOT NULL
+          AND t.códfundición IS NOT NULL
+          AND fpf.fecha >= CDate(?) AND fpf.fecha < CDate(?)
+    """, [mes_list[0] + "-01", today.replace(day=1).isoformat()])
+    return {
+        "meses": mes_list,
+        "defectos":    _top5_per_month(rech_rows, "defecto"),
+        "reparaciones": _top5_per_month(rep_rows,  "reparacion"),
+    }
 
 
 @app.get("/api/analytics/top_piezas")
 def analytics_top_piezas(meses: int = Query(default=6, ge=3, le=12)):
     import datetime as _dt
-    conn = get_db()
-    try:
-        today = _dt.date.today()
-        mes_list = []
-        for i in range(meses, 0, -1):
-            m = today.month - i
-            y = today.year
-            while m <= 0:
-                m += 12
-                y -= 1
-            mes_list.append(f"{y:04d}-{m:02d}")
+    today = _dt.date.today()
+    mes_list = []
+    for i in range(meses, 0, -1):
+        m = today.month - i
+        y = today.year
+        while m <= 0:
+            m += 12
+            y -= 1
+        mes_list.append(f"{y:04d}-{m:02d}")
 
-        def _w2m(year, week):
-            jan4 = _dt.date(int(year), 1, 4)
-            return (jan4 - _dt.timedelta(days=jan4.weekday()) + _dt.timedelta(weeks=int(week)-1)).strftime("%Y-%m")
+    def _w2m(year, week):
+        jan4 = _dt.date(int(year), 1, 4)
+        return (jan4 - _dt.timedelta(days=jan4.weekday()) + _dt.timedelta(weeks=int(week)-1)).strftime("%Y-%m")
 
-        # --- rechazadas per pieza per month (grouped by production date) ---
-        rech_rows = conn.execute("""
-            SELECT strftime('%Y-%m', fpf.fecha) as mes,
-                   t.idpesopieza as cod,
-                   np.nombrepieza as nombre,
-                   ROUND(SUM(t.cantidadrechazada * pp.pesopieza * COALESCE(np.coefcompl, 1)), 1) as kg,
-                   CAST(SUM(t.cantidadrechazada) AS INTEGER) as cant
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza
-            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            WHERE fpf.fecha IS NOT NULL AND t.códfundición IS NOT NULL
-              AND t.cantidadrechazada > 0
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-            GROUP BY mes, t.idpesopieza
-        """).fetchall()
+    # --- rechazadas per pieza per month (grouped by production date) ---
+    rech_rows = access_directo.ejecutar(f"""
+        SELECT Format(fpf.fecha, 'yyyy-mm') as mes,
+               t.idpesopieza as cod,
+               np.nombrepieza as nombre,
+               ROUND(SUM(t.cantidadrechazada * pp.pesopieza * IIF(np.coefcompl IS NULL, 1, np.coefcompl)), 1) as kg,
+               Fix(SUM(t.cantidadrechazada)) as cant
+        FROM ((Trabajos t
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        INNER JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza)
+        LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
+        WHERE fpf.fecha IS NOT NULL AND t.códfundición IS NOT NULL
+          AND t.cantidadrechazada > 0
+          AND fpf.fecha >= CDate(?) AND fpf.fecha < CDate(?)
+        GROUP BY Format(fpf.fecha, 'yyyy-mm'), t.idpesopieza, np.nombrepieza
+    """, [mes_list[0] + "-01", today.replace(day=1).isoformat()])
+    # --- devueltas per pieza per semana ---
+    dev_rows = access_directo.ejecutar("""
+        SELECT id.año, id.semana, id.códpieza as cod,
+               np.nombrepieza as nombre,
+               ROUND(SUM(id.[cantidaddevolución] * pp.pesopieza), 1) as kg,
+               Fix(SUM(id.[cantidaddevolución])) as cant
+        FROM ([ItemDevolución] id
+        INNER JOIN PesosDePiezas pp ON pp.códpieza = id.códpieza)
+        LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
+        GROUP BY id.año, id.semana, id.códpieza, np.nombrepieza
+    """)
 
-        # --- devueltas per pieza per semana ---
-        dev_rows = conn.execute("""
-            SELECT id.año, id.semana, id.códpieza as cod,
-                   np.nombrepieza as nombre,
-                   ROUND(SUM(id."cantidaddevolución" * pp.pesopieza), 1) as kg,
-                   CAST(SUM(id."cantidaddevolución") AS INTEGER) as cant
-            FROM "ItemDevolución" id
-            JOIN PesosDePiezas pp ON pp.códpieza = id.códpieza
-            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            GROUP BY id.año, id.semana, id.códpieza
-        """).fetchall()
+    # --- reparadas per pieza per month (grouped by production date) ---
+    rep_rows = access_directo.ejecutar(f"""
+        SELECT Format(fpf.fecha, 'yyyy-mm') as mes,
+               t.idpesopieza as cod,
+               np.nombrepieza as nombre,
+               ROUND(SUM(t.cantidadreparada * pp.pesopieza * IIF(np.coefcompl IS NULL, 1, np.coefcompl)), 1) as kg,
+               Fix(SUM(t.cantidadreparada)) as cant
+        FROM ((Trabajos t
+        INNER JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        INNER JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza)
+        LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
+        WHERE fpf.fecha IS NOT NULL AND t.códfundición IS NOT NULL
+          AND t.cantidadreparada > 0
+          AND fpf.fecha >= CDate(?) AND fpf.fecha < CDate(?)
+        GROUP BY Format(fpf.fecha, 'yyyy-mm'), t.idpesopieza, np.nombrepieza
+    """, [mes_list[0] + "-01", today.replace(day=1).isoformat()])
+    mes_set = set(mes_list)
+    nombres: dict = {}
 
-        # --- reparadas per pieza per month (grouped by production date) ---
-        rep_rows = conn.execute("""
-            SELECT strftime('%Y-%m', fpf.fecha) as mes,
-                   t.idpesopieza as cod,
-                   np.nombrepieza as nombre,
-                   ROUND(SUM(t.cantidadreparada * pp.pesopieza * COALESCE(np.coefcompl, 1)), 1) as kg,
-                   CAST(SUM(t.cantidadreparada) AS INTEGER) as cant
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = t.códfundición
-            JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza
-            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
-            WHERE fpf.fecha IS NOT NULL AND t.códfundición IS NOT NULL
-              AND t.cantidadreparada > 0
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-            GROUP BY mes, t.idpesopieza
-        """).fetchall()
+    # build rech_map[mes][cod] = kg,  rech_cnt[mes][cod] = cant
+    rech_map: dict = {}
+    rech_cnt: dict = {}
+    for r in rech_rows:
+        if r["mes"] not in mes_set:
+            continue
+        nombres[r["cod"]] = r["nombre"] or f"#{r['cod']}"
+        rech_map.setdefault(r["mes"], {})[r["cod"]] = round(r["kg"] or 0, 1)
+        rech_cnt.setdefault(r["mes"], {})[r["cod"]] = int(r["cant"] or 0)
 
-        mes_set = set(mes_list)
-        nombres: dict = {}
+    # build dev_map[mes][cod] = kg,  dev_cnt[mes][cod] = cant
+    dev_map: dict = {}
+    dev_cnt: dict = {}
+    for d in dev_rows:
+        try:
+            m = _w2m(d["año"], d["semana"])
+        except Exception:
+            continue
+        if m not in mes_set:
+            continue
+        cod = d["cod"]
+        nombres.setdefault(cod, d["nombre"] or f"#{cod}")
+        dev_map.setdefault(m, {}).setdefault(cod, 0)
+        dev_map[m][cod] = round(dev_map[m][cod] + (d["kg"] or 0), 1)
+        dev_cnt.setdefault(m, {}).setdefault(cod, 0)
+        dev_cnt[m][cod] += int(d["cant"] or 0)
 
-        # build rech_map[mes][cod] = kg,  rech_cnt[mes][cod] = cant
-        rech_map: dict = {}
-        rech_cnt: dict = {}
-        for r in rech_rows:
-            if r["mes"] not in mes_set:
-                continue
-            nombres[r["cod"]] = r["nombre"] or f"#{r['cod']}"
-            rech_map.setdefault(r["mes"], {})[r["cod"]] = round(r["kg"] or 0, 1)
-            rech_cnt.setdefault(r["mes"], {})[r["cod"]] = int(r["cant"] or 0)
+    # merge rech+dev kg and counts
+    rd_map: dict = {}
+    rd_cnt: dict = {}
+    for mes in mes_list:
+        rd_map[mes] = {}
+        rd_cnt[mes] = {}
+        for cod, kg in rech_map.get(mes, {}).items():
+            rd_map[mes][cod] = round(rd_map[mes].get(cod, 0) + kg, 1)
+            rd_cnt[mes][cod] = rd_cnt[mes].get(cod, 0) + rech_cnt.get(mes, {}).get(cod, 0)
+        for cod, kg in dev_map.get(mes, {}).items():
+            rd_map[mes][cod] = round(rd_map[mes].get(cod, 0) + kg, 1)
+            rd_cnt[mes][cod] = rd_cnt[mes].get(cod, 0) + dev_cnt.get(mes, {}).get(cod, 0)
 
-        # build dev_map[mes][cod] = kg,  dev_cnt[mes][cod] = cant
-        dev_map: dict = {}
-        dev_cnt: dict = {}
-        for d in dev_rows:
-            try:
-                m = _w2m(d["año"], d["semana"])
-            except Exception:
-                continue
-            if m not in mes_set:
-                continue
-            cod = d["cod"]
-            nombres.setdefault(cod, d["nombre"] or f"#{cod}")
-            dev_map.setdefault(m, {}).setdefault(cod, 0)
-            dev_map[m][cod] = round(dev_map[m][cod] + (d["kg"] or 0), 1)
-            dev_cnt.setdefault(m, {}).setdefault(cod, 0)
-            dev_cnt[m][cod] += int(d["cant"] or 0)
+    # build rep_map[mes][cod] = kg,  rep_cnt[mes][cod] = cant
+    rep_map: dict = {}
+    rep_cnt: dict = {}
+    nombres_rep: dict = {}
+    for r in rep_rows:
+        if r["mes"] not in mes_set:
+            continue
+        nombres_rep[r["cod"]] = r["nombre"] or f"#{r['cod']}"
+        rep_map.setdefault(r["mes"], {})[r["cod"]] = round(r["kg"] or 0, 1)
+        rep_cnt.setdefault(r["mes"], {})[r["cod"]] = int(r["cant"] or 0)
 
-        # merge rech+dev kg and counts
-        rd_map: dict = {}
-        rd_cnt: dict = {}
+    # disambiguate duplicate names (same nombrepieza, different códpieza)
+    def _dedup_nombres(nom_map):
+        seen: dict = {}
+        for cod, name in list(nom_map.items()):
+            if name in seen:
+                other = seen[name]
+                nom_map[cod]   = f"{name} (#{cod})"
+                nom_map[other] = f"{name} (#{other})"
+            else:
+                seen[name] = cod
+    _dedup_nombres(nombres)
+    _dedup_nombres(nombres_rep)
+
+    def top5_per_month(mes_map, cnt_map, nom_map):
+        result = []
         for mes in mes_list:
-            rd_map[mes] = {}
-            rd_cnt[mes] = {}
-            for cod, kg in rech_map.get(mes, {}).items():
-                rd_map[mes][cod] = round(rd_map[mes].get(cod, 0) + kg, 1)
-                rd_cnt[mes][cod] = rd_cnt[mes].get(cod, 0) + rech_cnt.get(mes, {}).get(cod, 0)
-            for cod, kg in dev_map.get(mes, {}).items():
-                rd_map[mes][cod] = round(rd_map[mes].get(cod, 0) + kg, 1)
-                rd_cnt[mes][cod] = rd_cnt[mes].get(cod, 0) + dev_cnt.get(mes, {}).get(cod, 0)
+            items = sorted(mes_map.get(mes, {}).items(), key=lambda x: -x[1])
+            top5 = items[:5]
+            otros_kg = round(sum(v for _, v in items[5:]), 1)
+            total = round(sum(v for _, v in items), 1)
+            cnts = cnt_map.get(mes, {})
+            result.append({
+                "mes": mes,
+                "top5": [{"cod": cod, "nombre": nom_map.get(cod, f"#{cod}"), "kg": round(kg, 1), "cant": cnts.get(cod, 0)} for cod, kg in top5],
+                "total": total,
+                "otros_kg": otros_kg,
+            })
+        return result
 
-        # build rep_map[mes][cod] = kg,  rep_cnt[mes][cod] = cant
-        rep_map: dict = {}
-        rep_cnt: dict = {}
-        nombres_rep: dict = {}
-        for r in rep_rows:
-            if r["mes"] not in mes_set:
-                continue
-            nombres_rep[r["cod"]] = r["nombre"] or f"#{r['cod']}"
-            rep_map.setdefault(r["mes"], {})[r["cod"]] = round(r["kg"] or 0, 1)
-            rep_cnt.setdefault(r["mes"], {})[r["cod"]] = int(r["cant"] or 0)
-
-        # disambiguate duplicate names (same nombrepieza, different códpieza)
-        def _dedup_nombres(nom_map):
-            seen: dict = {}
-            for cod, name in list(nom_map.items()):
-                if name in seen:
-                    other = seen[name]
-                    nom_map[cod]   = f"{name} (#{cod})"
-                    nom_map[other] = f"{name} (#{other})"
-                else:
-                    seen[name] = cod
-        _dedup_nombres(nombres)
-        _dedup_nombres(nombres_rep)
-
-        def top5_per_month(mes_map, cnt_map, nom_map):
-            result = []
-            for mes in mes_list:
-                items = sorted(mes_map.get(mes, {}).items(), key=lambda x: -x[1])
-                top5 = items[:5]
-                otros_kg = round(sum(v for _, v in items[5:]), 1)
-                total = round(sum(v for _, v in items), 1)
-                cnts = cnt_map.get(mes, {})
-                result.append({
-                    "mes": mes,
-                    "top5": [{"cod": cod, "nombre": nom_map.get(cod, f"#{cod}"), "kg": round(kg, 1), "cant": cnts.get(cod, 0)} for cod, kg in top5],
-                    "total": total,
-                    "otros_kg": otros_kg,
-                })
-            return result
-
-        return {
-            "meses": mes_list,
-            "rechazadas_devueltas": top5_per_month(rd_map, rd_cnt, nombres),
-            "reparadas":            top5_per_month(rep_map, rep_cnt, nombres_rep),
-        }
-    finally:
-        conn.close()
+    return {
+        "meses": mes_list,
+        "rechazadas_devueltas": top5_per_month(rd_map, rd_cnt, nombres),
+        "reparadas":            top5_per_month(rep_map, rep_cnt, nombres_rep),
+    }
 
 
 @app.get("/api/analytics/entregas_pieza")
@@ -5076,58 +5756,56 @@ def analytics_entregas_pieza(
     cliente: Optional[str] = Query(None),
 ):
     import datetime as _dt
-    conn = get_db()
-    try:
-        desde = (_dt.date.today().replace(day=1) - _dt.timedelta(days=1))
-        for _ in range(meses - 1):
-            desde = desde.replace(day=1) - _dt.timedelta(days=1)
-        desde_str = desde.strftime("%Y-%m")
+    desde = (_dt.date.today().replace(day=1) - _dt.timedelta(days=1))
+    for _ in range(meses - 1):
+        desde = desde.replace(day=1) - _dt.timedelta(days=1)
+    desde_str = desde.strftime("%Y-%m")
 
-        extra = ""
-        params: list = [desde_str]
-        if cliente:
-            extra = " AND np.códcliente = ?"
-            params.append(cliente)
+    extra = ""
+    params: list = [desde_str]
+    if cliente:
+        extra = " AND np.códcliente = ?"
+        params.append(cliente)
 
-        rows = conn.execute(f"""
-            SELECT substr(r.fecharemito, 1, 7)                    as mes,
-                   np.id                                           as pieza_id,
-                   np.nombrepieza                                  as nombre,
-                   np.códigopiezapuestoporcliente                  as codigo,
-                   np.códcliente                                   as cliente_cod,
-                   COALESCE(c.nombrefantasía, c.nombrecliente)     as cliente_nombre,
-                   SUM(id.cantidad)                                as cantidad,
-                   ROUND(SUM(id.cantidad * pp.pesopieza * COALESCE(np.coefcompl, 1)), 1) as kg_entregado
-            FROM ItemDetalle id
-            JOIN Remitos r         ON r.idnroremito  = id.idnroremito
-            JOIN PesosDePiezas pp  ON pp.códpieza    = id.códpieza
-            JOIN NombreDePiezas np ON np.id          = pp.nombredepiezasid_
-            LEFT JOIN Clientes c   ON c.códigocliente = np.códcliente
-            WHERE r.idnroremito > 10000 AND r.idnroremito < 90000
-              AND id.cantidad > 0
-              AND substr(r.fecharemito, 1, 7) >= ?
-              AND substr(r.fecharemito, 1, 7) <= strftime('%Y-%m', 'now')
-              {extra}
-            GROUP BY mes, np.id
-            ORDER BY mes DESC, kg_entregado DESC
-        """, params).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    rows = access_directo.ejecutar(f"""
+        SELECT Format(r.fecharemito, 'yyyy-mm')                    as mes,
+               np.id                                           as pieza_id,
+               np.nombrepieza                                  as nombre,
+               np.códigopiezapuestoporcliente                  as codigo,
+               np.códcliente                                   as cliente_cod,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía)     as cliente_nombre,
+               SUM(id.cantidad)                                as cantidad,
+               ROUND(SUM(id.cantidad * pp.pesopieza * IIF(np.coefcompl IS NULL, 1, np.coefcompl)), 1) as kg_entregado
+        FROM (((ItemDetalle id
+        INNER JOIN Remitos r         ON r.idnroremito  = id.idnroremito)
+        INNER JOIN PesosDePiezas pp  ON pp.códpieza    = id.códpieza)
+        INNER JOIN NombreDePiezas np ON np.id          = pp.nombredepiezasid_)
+        LEFT JOIN Clientes c   ON c.códigocliente = np.códcliente
+        WHERE r.idnroremito > 10000 AND r.idnroremito < 90000
+          AND id.cantidad > 0
+          AND Format(r.fecharemito, 'yyyy-mm') >= ?
+          AND Format(r.fecharemito, 'yyyy-mm') <= Format(Date(), 'yyyy-mm')
+          {extra}
+        GROUP BY Format(r.fecharemito, 'yyyy-mm'), np.id, np.nombrepieza, np.códigopiezapuestoporcliente,
+                 np.códcliente, c.nombrefantasía, c.nombrecliente
+        ORDER BY Format(r.fecharemito, 'yyyy-mm') DESC,
+                 ROUND(SUM(id.cantidad * pp.pesopieza * IIF(np.coefcompl IS NULL, 1, np.coefcompl)), 1) DESC
+    """, params)
+    return [dict(r) for r in rows]
 
 
 @app.get("/api/analytics/clientes/{codigo}")
 def analytics_cliente_detail(codigo: str):
     conn = get_db()
     try:
-        cl = conn.execute("""
+        cl = _access_first("""
             SELECT c.códigocliente as codigo,
                    c.nombrecliente as nombre,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as fantasia,
+                   IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as fantasia,
                    c.cuit,
                    c.contacto,
-                   c.e_mail_para_contacto as email,
-                   c.página_web as web,
+                   c.[e-mail para contacto] as email,
+                   c.[página web] as web,
                    c.condpago,
                    tcp.nombrecondiciondepago as condpago_desc,
                    c.observaciones,
@@ -5141,39 +5819,39 @@ def analytics_cliente_detail(codigo: str):
             FROM Clientes c
             LEFT JOIN TipoCondicionPago tcp ON c.condpago = tcp.idcondpago
             WHERE c.códigocliente = ?
-        """, (codigo,)).fetchone()
+        """, (codigo,))
         if not cl:
             raise HTTPException(404, f"Cliente '{codigo}' no encontrado")
 
         # Annual deliveries via ItemDetallePedido → Pedidos (with kg via pesoestablecido)
         # Use p.fechapedido as year source — fechacargaot is NULL on ~85% of rows
-        ent_rows = conn.execute("""
-            SELECT strftime('%Y', p.fechapedido) as año,
-                   COALESCE(SUM(t.cantidadentregada), 0) as entregadas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) as rechazadas,
-                   COALESCE(SUM(t.cantidadaprobada), 0) as aprobadas,
-                   ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadentregada * np.pesoestablecido ELSE 0 END), 1) as kg_entregadas,
-                   ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadrechazada * np.pesoestablecido ELSE 0 END), 1) as kg_rechazadas
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
+        ent_rows = access_directo.ejecutar("""
+            SELECT Format(p.fechapedido, 'yyyy') as año,
+                   IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) as entregadas,
+                   IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada)) as rechazadas,
+                   IIF(SUM(t.cantidadaprobada) IS NULL, 0, SUM(t.cantidadaprobada)) as aprobadas,
+                   ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadentregada * np.pesoestablecido, 0)), 1) as kg_entregadas,
+                   ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadrechazada * np.pesoestablecido, 0)), 1) as kg_rechazadas
+            FROM ((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
             LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id
             WHERE p.códigocliente = ? AND t.cantidadentregada > 0
               AND p.fechapedido IS NOT NULL
-            GROUP BY año ORDER BY año
-        """, (codigo,)).fetchall()
+            GROUP BY Format(p.fechapedido, 'yyyy') ORDER BY Format(p.fechapedido, 'yyyy')
+        """, (codigo,))
 
         # Annual returns: ItemDevolución → PesosDePiezas → NombreDePiezas (with kg)
-        dev_rows = conn.execute("""
-            SELECT CAST(id.año AS TEXT) as año,
-                   COALESCE(SUM(id."cantidaddevolución"), 0) as devueltas,
-                   ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN id."cantidaddevolución" * np.pesoestablecido ELSE 0 END), 1) as kg_devueltas
-            FROM "ItemDevolución" id
-            JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza
-            JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
+        dev_rows = access_directo.ejecutar("""
+            SELECT (id.año & '') as año,
+                   IIF(SUM(id.[cantidaddevolución]) IS NULL, 0, SUM(id.[cantidaddevolución])) as devueltas,
+                   ROUND(SUM(IIF(np.pesoestablecido > 0, id.[cantidaddevolución] * np.pesoestablecido, 0)), 1) as kg_devueltas
+            FROM ([ItemDevolución] id
+            INNER JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza)
+            INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
             WHERE np.códcliente = ?
             GROUP BY id.año ORDER BY id.año
-        """, (codigo,)).fetchall()
+        """, (codigo,))
         dev_map = {r["año"]: dict(r) for r in dev_rows}
 
         anual = []
@@ -5199,34 +5877,36 @@ def analytics_cliente_detail(codigo: str):
             })
 
         # Pieces list with delivery + return totals
-        piezas_rows = conn.execute("""
+        piezas_rows = access_directo.ejecutar("""
             SELECT np.id as pieza_id,
                    np.códigopiezapuestoporcliente as codigo_pieza,
                    np.nombrepieza as nombre,
                    np.pesoestablecido as peso,
-                   COALESCE(SUM(t.cantidadentregada), 0) as entregadas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) as rechazadas
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
-            JOIN NombreDePiezas np ON idp.idpieza = np.id
+                   IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) as entregadas,
+                   IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada)) as rechazadas
+            FROM ((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
+            INNER JOIN NombreDePiezas np ON idp.idpieza = np.id
             WHERE p.códigocliente = ? AND t.cantidadentregada > 0
-            GROUP BY np.id
-            ORDER BY entregadas DESC
-        """, (codigo,)).fetchall()
+            GROUP BY np.id, np.códigopiezapuestoporcliente, np.nombrepieza, np.pesoestablecido
+            ORDER BY Sum(t.cantidadentregada) DESC
+        """, (codigo,))
 
         # Returns per piece (batch query): ItemDevolución → PesosDePiezas → NombreDePiezas
         dev_pieza: dict[int, int] = {}
         if piezas_rows:
             ids = tuple(r["pieza_id"] for r in piezas_rows)
             ph = ",".join("?" * len(ids))
-            dp = conn.execute(
-                f'SELECT pp.nombredepiezasid_, COALESCE(SUM(id."cantidaddevolución"), 0) as devueltas '
-                f'FROM "ItemDevolución" id '
-                f'JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza '
-                f'WHERE pp.nombredepiezasid_ IN ({ph}) GROUP BY pp.nombredepiezasid_',
+            dp = access_directo.ejecutar(
+                f"""
+                SELECT pp.nombredepiezasid_, IIF(SUM(id.[cantidaddevolución]) IS NULL, 0, SUM(id.[cantidaddevolución])) as devueltas
+                FROM [ItemDevolución] id
+                INNER JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza
+                WHERE pp.nombredepiezasid_ IN ({ph}) GROUP BY pp.nombredepiezasid_
+                """,
                 ids,
-            ).fetchall()
+            )
             dev_pieza = {r["nombredepiezasid_"]: r["devueltas"] for r in dp}
 
         # probeta config por pieza
@@ -5258,21 +5938,22 @@ def analytics_cliente_detail(codigo: str):
 
         todas_con_probeta = bool(piezas) and len(probeta_set) == len(piezas)
 
-        mensual_cl = conn.execute("""
-            SELECT strftime('%Y', p.fechapedido) AS año,
-                   CAST(strftime('%m', p.fechapedido) AS INTEGER) AS mes,
-                   COALESCE(SUM(t.cantidadentregada), 0) AS entregadas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) AS rechazadas,
-                   ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadentregada * np.pesoestablecido ELSE 0 END), 1) AS kg_entregadas,
-                   ROUND(SUM(CASE WHEN np.pesoestablecido > 0 THEN t.cantidadrechazada * np.pesoestablecido ELSE 0 END), 1) AS kg_rechazadas
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
+        mensual_cl = access_directo.ejecutar("""
+            SELECT Format(p.fechapedido, 'yyyy') AS año,
+                   Month(p.fechapedido) AS mes,
+                   IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) AS entregadas,
+                   IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada)) AS rechazadas,
+                   ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadentregada * np.pesoestablecido, 0)), 1) AS kg_entregadas,
+                   ROUND(SUM(IIF(np.pesoestablecido > 0, t.cantidadrechazada * np.pesoestablecido, 0)), 1) AS kg_rechazadas
+            FROM ((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
             LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id
             WHERE p.códigocliente = ? AND t.cantidadentregada > 0
               AND p.fechapedido IS NOT NULL
-            GROUP BY año, mes ORDER BY año, mes
-        """, (codigo,)).fetchall()
+            GROUP BY Format(p.fechapedido, 'yyyy'), Month(p.fechapedido)
+            ORDER BY Format(p.fechapedido, 'yyyy'), Month(p.fechapedido)
+        """, (codigo,))
 
         return {
             "cliente": dict(cl),
@@ -5285,7 +5966,7 @@ def analytics_cliente_detail(codigo: str):
             "mensual": [dict(r) for r in mensual_cl],
             "piezas": piezas,
             "todas_con_probeta": todas_con_probeta,
-            "raw": _raw(conn, "Clientes", "códigocliente", codigo),
+            "raw": _raw("Clientes", "códigocliente", codigo),
         }
     finally:
         conn.close()
@@ -5295,40 +5976,40 @@ def analytics_cliente_detail(codigo: str):
 def analytics_pieza_detail(pieza_id: int):
     conn = get_db()
     try:
-        pieza = conn.execute("""
+        pieza = _access_first("""
             SELECT id as pieza_id, códcliente as codigo_cliente,
                    códigopiezapuestoporcliente as codigo_pieza,
                    nombrepieza as nombre,
                    pesoestablecido as peso
             FROM NombreDePiezas WHERE id = ?
-        """, (pieza_id,)).fetchone()
+        """, (pieza_id,))
         if not pieza:
             raise HTTPException(404, f"Pieza {pieza_id} no encontrada")
 
         # Annual delivery from Trabajos via ItemDetallePedido → Pedidos
         # Use p.fechapedido — fechacargaot is NULL on ~85% of rows
-        ent_rows = conn.execute("""
-            SELECT strftime('%Y', p.fechapedido) as año,
-                   COALESCE(SUM(t.cantidadentregada), 0) as entregadas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) as rechazadas,
-                   COALESCE(SUM(t.cantidadaprobada), 0) as aprobadas
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
+        ent_rows = access_directo.ejecutar("""
+            SELECT Format(p.fechapedido, 'yyyy') as año,
+                   IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) as entregadas,
+                   IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada)) as rechazadas,
+                   IIF(SUM(t.cantidadaprobada) IS NULL, 0, SUM(t.cantidadaprobada)) as aprobadas
+            FROM (Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido
             WHERE idp.idpieza = ? AND t.cantidadentregada > 0
               AND p.fechapedido IS NOT NULL
-            GROUP BY año ORDER BY año
-        """, (pieza_id,)).fetchall()
+            GROUP BY Format(p.fechapedido, 'yyyy') ORDER BY Format(p.fechapedido, 'yyyy')
+        """, (pieza_id,))
 
         # Annual returns: ItemDevolución → PesosDePiezas (filter by NombreDePiezas.id)
-        dev_rows = conn.execute("""
-            SELECT CAST(id.año AS TEXT) as año,
-                   COALESCE(SUM(id."cantidaddevolución"), 0) as devueltas
-            FROM "ItemDevolución" id
-            JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza
+        dev_rows = access_directo.ejecutar("""
+            SELECT (id.año & '') as año,
+                   IIF(SUM(id.[cantidaddevolución]) IS NULL, 0, SUM(id.[cantidaddevolución])) as devueltas
+            FROM [ItemDevolución] id
+            INNER JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza
             WHERE pp.nombredepiezasid_ = ?
             GROUP BY id.año ORDER BY id.año
-        """, (pieza_id,)).fetchall()
+        """, (pieza_id,))
         dev_map = {r["año"]: r["devueltas"] for r in dev_rows}
         ent_map = {r["año"]: r for r in ent_rows}
 
@@ -5348,16 +6029,16 @@ def analytics_pieza_detail(pieza_id: int):
                 "tasa": round(dev / ent * 100, 2) if ent else 0,
             })
 
-        defectos = _sum_defects(conn, pieza_id)
+        defectos = _sum_defects_access("pp.nombredepiezasid_ = ?", [pieza_id])
 
         # InfTécnica* tables — each has (idpieza, resumen, detalle, [extras])
         def _inf(table, extras=None):
-            row = conn.execute(
-                f'SELECT * FROM "{table}" WHERE idpieza = ?', (pieza_id,)
-            ).fetchone()
+            row = _access_first(
+                f'SELECT * FROM [{table}] WHERE idpieza = ?', (pieza_id,)
+            )
             if not row:
                 return None
-            d = dict(row)
+            d = {k.lower(): v for k, v in row.items()}
             d.pop("idpieza", None)
             return d
 
@@ -5376,18 +6057,19 @@ def analytics_pieza_detail(pieza_id: int):
         pide_probeta = bool(cfg["pide_probeta_traccion"]) if cfg else False
 
         peso_pz = pieza["peso"] or 0
-        mensual_pz = conn.execute("""
-            SELECT strftime('%Y', p.fechapedido) AS año,
-                   CAST(strftime('%m', p.fechapedido) AS INTEGER) AS mes,
-                   COALESCE(SUM(t.cantidadentregada), 0) AS entregadas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) AS rechazadas
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
+        mensual_pz = access_directo.ejecutar("""
+            SELECT Format(p.fechapedido, 'yyyy') AS año,
+                   Month(p.fechapedido) AS mes,
+                   IIF(SUM(t.cantidadentregada) IS NULL, 0, SUM(t.cantidadentregada)) AS entregadas,
+                   IIF(SUM(t.cantidadrechazada) IS NULL, 0, SUM(t.cantidadrechazada)) AS rechazadas
+            FROM (Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido
             WHERE idp.idpieza = ? AND t.cantidadentregada > 0
               AND p.fechapedido IS NOT NULL
-            GROUP BY año, mes ORDER BY año, mes
-        """, (pieza_id,)).fetchall()
+            GROUP BY Format(p.fechapedido, 'yyyy'), Month(p.fechapedido)
+            ORDER BY Format(p.fechapedido, 'yyyy'), Month(p.fechapedido)
+        """, (pieza_id,))
         # kg computed from known peso (single pieza, no JOIN needed)
         mensual_pz_out = []
         for r in mensual_pz:
@@ -5403,7 +6085,7 @@ def analytics_pieza_detail(pieza_id: int):
             "defectos": defectos,
             "inftecnica": inftecnica,
             "pide_probeta_traccion": pide_probeta,
-            "raw": _raw(conn, "NombreDePiezas", "id", pieza_id),
+            "raw": _raw("NombreDePiezas", "id", pieza_id),
         }
     finally:
         conn.close()
@@ -5414,68 +6096,39 @@ def analytics_defectos(
     cliente: Optional[str] = Query(None),
     año: Optional[int] = Query(None),
 ):
-    conn = get_db()
-    try:
-        where_parts: list[str] = []
-        params: list = []
-
-        if cliente:
-            where_parts.append("np.códcliente = ?")
-            params.append(cliente)
-        if año:
-            where_parts.append("id.año = ?")
-            params.append(año)
-
-        where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
-
-        cols = _defect_cols(conn)
-        if cols:
-            expr = ", ".join(f'COALESCE(SUM(id."{c}"), 0) as "{c}"' for c in cols)
-            row = conn.execute(
-                f'SELECT {expr} FROM "ItemDevolución" id '
-                f'JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza '
-                f'JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id {where}',
-                params,
-            ).fetchone()
-            defectos = [
-                {"tipo": c, "label": _DEFECT_NAMES[c], "total": row[c]}
-                for c in cols if row[c] > 0
-            ]
-            defectos.sort(key=lambda x: x["total"], reverse=True)
-        else:
-            defectos = []
-
-        top_piezas = conn.execute(
-            f'SELECT np.id as pieza_id, np.nombrepieza as nombre, '
-            f'COALESCE(SUM(id."cantidaddevolución"), 0) as devueltas '
-            f'FROM "ItemDevolución" id '
-            f'JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza '
-            f'JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id '
-            f'{where} GROUP BY np.id ORDER BY devueltas DESC LIMIT 15',
-            params,
-        ).fetchall()
-
-        return {
-            "defectos": defectos,
-            "top_piezas": [dict(r) for r in top_piezas],
-        }
-    finally:
-        conn.close()
+    filtros, params = [], []
+    if cliente:
+        filtros.append("np.códcliente = ?")
+        params.append(cliente)
+    if año:
+        filtros.append("id.año = ?")
+        params.append(año)
+    condicion = " AND ".join(filtros)
+    defectos = _sum_defects_access(condicion, params)
+    where = f"WHERE {condicion}" if condicion else ""
+    top_piezas = access_directo.ejecutar(f"""
+        SELECT TOP 15 np.id AS pieza_id, np.nombrepieza AS nombre, SUM(id.cantidaddevolución) AS devueltas
+        FROM ((ItemDevolución id
+            INNER JOIN PesosDePiezas pp ON id.códpieza = pp.códpieza)
+            INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id)
+        {where}
+        GROUP BY np.id, np.nombrepieza
+        ORDER BY SUM(id.cantidaddevolución) DESC, np.id
+    """, params)
+    for r in top_piezas:
+        r["devueltas"] = r["devueltas"] or 0
+    return {"defectos": defectos, "top_piezas": top_piezas}
 
 
 # ── Shared query helper ───────────────────────────────────────────────────────
 
 @app.get("/api/estados_ot")
 def get_estados_ot():
-    conn = get_db()
-    try:
-        rows = conn.execute(
-            "SELECT códigoestado AS codigo, leyendaestado AS leyenda, "
-            "comentarios, prioridad FROM Estados ORDER BY prioridad"
-        ).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access simple)."""
+    return access_directo.ejecutar(
+        "SELECT códigoestado AS codigo, leyendaestado AS leyenda, "
+        "comentarios, prioridad FROM Estados ORDER BY prioridad"
+    )
 
 
 _EST_LABELS: dict = {
@@ -5501,6 +6154,23 @@ def _est_map(conn: sqlite3.Connection) -> dict:
 
 # ── Pedidos ───────────────────────────────────────────────────────────────────
 
+def _paginar_access(id_sql: str, params: list, pk: str, page: int, page_size: int):
+    """Primera pasada de la paginación de listados Access-directo: trae SOLO
+    la columna id (filtrada/ordenada), nunca el resto de las columnas de
+    toda la tabla -- Jet no tiene OFFSET, pero además un listado de ~20-30
+    mil filas completas (texto largo incluido) tarda decenas de segundos en
+    serializarse por el sidecar; solo el id, en cambio, es rápido incluso
+    sin filtro. Devuelve (ids de la página pedida, total de filas que
+    matchean). El llamador hace una segunda consulta acotada a esos ids
+    (WHERE pk IN (...)) para traer el resto de las columnas de esa página
+    nada más."""
+    id_rows = access_directo.ejecutar(id_sql, params)
+    all_ids = [r[pk] for r in id_rows]
+    total = len(all_ids)
+    offset = (page - 1) * page_size
+    return all_ids[offset:offset + page_size], total
+
+
 @app.get("/api/pedidos")
 def get_pedidos(
     año: Optional[int] = Query(None),
@@ -5511,108 +6181,116 @@ def get_pedidos(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    conn = get_db()
-    try:
-        est = _est_map(conn)
-        wp, pa = [], []
-        if año:
-            wp.append("strftime('%Y', p.fechapedido) = ?"); pa.append(str(año))
-        if meses:
-            wp.append("date(p.fechapedido) >= date('now', ? || ' months')"); pa.append(f"-{meses}")
-        if cliente:
-            wp.append("p.códigocliente = ?"); pa.append(cliente)
-        if estado:
-            wp.append("p.estadopedido = ?"); pa.append(estado)
-        for term in search:
-            s = f"%{term.strip()}%"
-            wp.append("(COALESCE(c.nombrefantasía, c.nombrecliente) LIKE ? OR CAST(p.nropedido AS TEXT) LIKE ? OR p.observaciones LIKE ? OR p.códigocliente LIKE ?)")
-            pa.extend([s, s, s, s])
-        where = ("WHERE " + " AND ".join(wp)) if wp else ""
-        base = "FROM Pedidos p JOIN Clientes c ON p.códigocliente = c.códigocliente"
+    """Access directo (Fase 1: puro_access media) -- paginación en dos
+    pasadas (ver _paginar_access), porque Jet no tiene OFFSET y traer la
+    tabla completa con todas sus columnas para después recortarla en
+    Python tardaba decenas de segundos con esta cantidad de filas."""
+    est = _est_map(None)
+    wp, pa = [], []
+    if año:
+        wp.append("Year(p.fechapedido) = ?"); pa.append(año)
+    if meses:
+        wp.append("p.fechapedido >= DateAdd('m', ?, Now())"); pa.append(-meses)
+    if cliente:
+        wp.append("p.códigocliente = ?"); pa.append(cliente)
+    if estado:
+        wp.append("p.estadopedido = ?"); pa.append(estado)
+    for term in search:
+        s = f"%{term.strip()}%"
+        wp.append("(IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) LIKE ? OR CStr(p.nropedido) LIKE ? OR p.observaciones LIKE ? OR p.códigocliente LIKE ?)")
+        pa.extend([s, s, s, s])
+    where = ("WHERE " + " AND ".join(wp)) if wp else ""
+    base_from = "FROM Pedidos p INNER JOIN Clientes c ON p.códigocliente = c.códigocliente"
 
-        total = conn.execute(f"SELECT COUNT(*) {base} {where}", pa).fetchone()[0]
-        offset = (page - 1) * page_size
-        rows = conn.execute(f"""
+    page_ids, total = _paginar_access(
+        f"SELECT p.idpedido {base_from} {where} ORDER BY p.fechapedido DESC", pa, "idpedido", page, page_size,
+    )
+    rows = []
+    if page_ids:
+        ph = ",".join("?" * len(page_ids))
+        rows = access_directo.ejecutar(f"""
             SELECT p.idpedido, p.nropedido, p.códigocliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                   IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
                    p.fechapedido, p.estadopedido, p.observaciones
-            {base} {where} ORDER BY p.fechapedido DESC LIMIT ? OFFSET ?
-        """, pa + [page_size, offset]).fetchall()
+            {base_from} WHERE p.idpedido IN ({ph}) ORDER BY p.fechapedido DESC
+        """, page_ids)
 
-        ids = tuple(r["idpedido"] for r in rows)
-        cnt_map: dict = {}
-        if ids:
-            ph = ",".join("?" * len(ids))
-            for r in conn.execute(
-                f"SELECT idpedido, COUNT(*) as n FROM ItemDetallePedido WHERE idpedido IN ({ph}) GROUP BY idpedido", ids
-            ).fetchall():
-                cnt_map[r["idpedido"]] = r["n"]
+    ids = [r["idpedido"] for r in rows]
+    cnt_map: dict = {}
+    if ids:
+        ph = ",".join("?" * len(ids))
+        for r in access_directo.ejecutar(
+            f"SELECT idpedido, COUNT(*) as n FROM ItemDetallePedido WHERE idpedido IN ({ph}) GROUP BY idpedido", ids
+        ):
+            cnt_map[r["idpedido"]] = r["n"]
 
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["estado_label"] = est.get(d["estadopedido"] or "", d["estadopedido"] or "")
-            d["n_items"] = cnt_map.get(d["idpedido"], 0)
-            result.append(d)
+    result = []
+    for d in rows:
+        d["estado_label"] = est.get(d["estadopedido"] or "", d["estadopedido"] or "")
+        d["n_items"] = cnt_map.get(d["idpedido"], 0)
+        result.append(d)
 
-        return {"rows": result, "total": total, "page": page, "page_size": page_size,
-                "pages": max(1, (total + page_size - 1) // page_size)}
-    finally:
-        conn.close()
+    return {"rows": result, "total": total, "page": page, "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size)}
 
 
 @app.get("/api/pedidos/{pedido_id}")
 def get_pedido_detail(pedido_id: int):
-    conn = get_db()
-    try:
-        est = _est_map(conn)
-        p = conn.execute("""
-            SELECT p.idpedido, p.nropedido, p.códigocliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
-                   p.fechapedido, p.estadopedido, p.observaciones,
-                   p.parastock, p.pagoanticipado, p.confirmarpedido
-            FROM Pedidos p JOIN Clientes c ON p.códigocliente = c.códigocliente
-            WHERE p.idpedido = ?
-        """, (pedido_id,)).fetchone()
-        if not p:
-            raise HTTPException(404, f"Pedido {pedido_id} no encontrado")
+    """Access directo (Fase 1: puro_access media) -- CASE WHEN (sin CTE, así
+    que no entra en el cluster diferido) se traduce a IIF; COALESCE de dos
+    MAX() se resuelve con un IIF anidado sobre esos mismos dos MAX()."""
+    est = _est_map(None)
+    p_rows = access_directo.ejecutar("""
+        SELECT p.idpedido, p.nropedido, p.códigocliente,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
+               p.fechapedido, p.estadopedido, p.observaciones,
+               p.parastock, p.pagoanticipado, p.confirmarpedido
+        FROM Pedidos p INNER JOIN Clientes c ON p.códigocliente = c.códigocliente
+        WHERE p.idpedido = ?
+    """, [pedido_id])
+    if not p_rows:
+        raise HTTPException(404, f"Pedido {pedido_id} no encontrado")
 
-        items = conn.execute("""
-            SELECT idp.iditempedido, idp.cantidadpedida, idp.fechadeentrega,
-                   idp.estadoitem, idp.fechasolicitadaentrega,
-                   np.id as pieza_id, np.nombrepieza,
-                   np.códigopiezapuestoporcliente as codigo_pieza,
-                   COALESCE(SUM(t.cantidadentregada), 0) as entregadas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) as rechazadas,
-                   COALESCE(SUM(t.cantidadproducida), 0) as producidas,
-                   last_ot.ot_id,
-                   t_last.estadotrabajo AS ot_estado
-            FROM ItemDetallePedido idp
-            JOIN NombreDePiezas np ON idp.idpieza = np.id
-            LEFT JOIN Trabajos t ON idp.iditempedido = t.iditempedido
+    items = access_directo.ejecutar("""
+        SELECT idp.iditempedido, idp.cantidadpedida, idp.fechadeentrega,
+               idp.estadoitem, idp.fechasolicitadaentrega,
+               np.id as pieza_id, np.nombrepieza,
+               np.códigopiezapuestoporcliente as codigo_pieza,
+               SUM(t.cantidadentregada) as entregadas,
+               SUM(t.cantidadrechazada) as rechazadas,
+               SUM(t.cantidadproducida) as producidas,
+               last_ot.ot_id,
+               t_last.estadotrabajo AS ot_estado
+        FROM ((((ItemDetallePedido idp
+            INNER JOIN NombreDePiezas np ON idp.idpieza = np.id)
+            LEFT JOIN Trabajos t ON idp.iditempedido = t.iditempedido)
             LEFT JOIN (
-                SELECT iditempedido, MAX(iditemtrabajo) AS ot_id
+                SELECT iditempedido,
+                       IIF(MAX(IIF(UCase(estadotrabajo) NOT IN ('A','B'), iditemtrabajo, NULL)) IS NOT NULL,
+                           MAX(IIF(UCase(estadotrabajo) NOT IN ('A','B'), iditemtrabajo, NULL)),
+                           MAX(iditemtrabajo)) AS ot_id
                 FROM Trabajos GROUP BY iditempedido
-            ) last_ot ON last_ot.iditempedido = idp.iditempedido
-            LEFT JOIN Trabajos t_last ON t_last.iditemtrabajo = last_ot.ot_id
-            WHERE idp.idpedido = ?
-            GROUP BY idp.iditempedido
-            ORDER BY np.nombrepieza
-        """, (pedido_id,)).fetchall()
+            ) last_ot ON last_ot.iditempedido = idp.iditempedido)
+            LEFT JOIN Trabajos t_last ON t_last.iditemtrabajo = last_ot.ot_id)
+        WHERE idp.idpedido = ?
+        GROUP BY idp.iditempedido, idp.cantidadpedida, idp.fechadeentrega,
+                 idp.estadoitem, idp.fechasolicitadaentrega, np.id, np.nombrepieza,
+                 np.códigopiezapuestoporcliente, last_ot.ot_id, t_last.estadotrabajo
+        ORDER BY np.nombrepieza
+    """, [pedido_id])
 
-        pd_dict = dict(p)
-        pd_dict["estado_label"] = est.get(pd_dict["estadopedido"] or "", pd_dict["estadopedido"] or "")
-        result_items = []
-        for r in items:
-            d = dict(r)
-            d["estado_label"] = est.get(d["estadoitem"] or "", d["estadoitem"] or "")
-            code = d.get("ot_estado") or ""
-            d["ot_estado"] = est.get(code, code) if code else None
-            result_items.append(d)
-        return {"pedido": pd_dict, "items": result_items,
-                "raw": _raw(conn, "Pedidos", "idpedido", pedido_id)}
-    finally:
-        conn.close()
+    pd_dict = p_rows[0]
+    pd_dict["estado_label"] = est.get(pd_dict["estadopedido"] or "", pd_dict["estadopedido"] or "")
+    result_items = []
+    for d in items:
+        for c in ("entregadas", "rechazadas", "producidas"):
+            d[c] = d.get(c) or 0
+        d["estado_label"] = est.get(d["estadoitem"] or "", d["estadoitem"] or "")
+        code = d.get("ot_estado") or ""
+        d["ot_estado"] = est.get(code, code) if code else None
+        result_items.append(d)
+    return {"pedido": pd_dict, "items": result_items,
+            "raw": _raw("Pedidos", "idpedido", pedido_id)}
 
 
 # ── Remitos ───────────────────────────────────────────────────────────────────
@@ -5626,82 +6304,80 @@ def get_remitos(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    conn = get_db()
-    try:
-        wp, pa = [], []
-        if año:
-            wp.append("strftime('%Y', r.fecharemito) = ?"); pa.append(str(año))
-        if meses:
-            wp.append("date(r.fecharemito) >= date('now', ? || ' months')"); pa.append(f"-{meses}")
-        if cliente:
-            wp.append("r.códigocliente = ?"); pa.append(cliente)
-        for term in search:
-            s = f"%{term.strip()}%"
-            wp.append("(COALESCE(c.nombrefantasía, c.nombrecliente) LIKE ? OR CAST(r.idnroremito AS TEXT) LIKE ? OR r.observaciones LIKE ? OR r.códigocliente LIKE ?)")
-            pa.extend([s, s, s, s])
-        where = ("WHERE " + " AND ".join(wp)) if wp else ""
-        base = "FROM Remitos r JOIN Clientes c ON r.códigocliente = c.códigocliente"
+    """Access directo (Fase 1: puro_access media) -- paginación en dos
+    pasadas (ver _paginar_access)."""
+    wp, pa = [], []
+    if año:
+        wp.append("Year(r.fecharemito) = ?"); pa.append(año)
+    if meses:
+        wp.append("r.fecharemito >= DateAdd('m', ?, Now())"); pa.append(-meses)
+    if cliente:
+        wp.append("r.códigocliente = ?"); pa.append(cliente)
+    for term in search:
+        s = f"%{term.strip()}%"
+        wp.append("(IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) LIKE ? OR CStr(r.idnroremito) LIKE ? OR r.observaciones LIKE ? OR r.códigocliente LIKE ?)")
+        pa.extend([s, s, s, s])
+    where = ("WHERE " + " AND ".join(wp)) if wp else ""
+    base_from = "FROM Remitos r INNER JOIN Clientes c ON r.códigocliente = c.códigocliente"
 
-        total = conn.execute(f"SELECT COUNT(*) {base} {where}", pa).fetchone()[0]
-        offset = (page - 1) * page_size
-        rows = conn.execute(f"""
+    page_ids, total = _paginar_access(
+        f"SELECT r.idnroremito {base_from} {where} ORDER BY r.fecharemito DESC", pa, "idnroremito", page, page_size,
+    )
+    rows = []
+    if page_ids:
+        ph = ",".join("?" * len(page_ids))
+        rows = access_directo.ejecutar(f"""
             SELECT r.idnroremito, r.códigocliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                   IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
                    r.fecharemito, r.marcacontrolado, r.observaciones
-            {base} {where} ORDER BY r.fecharemito DESC LIMIT ? OFFSET ?
-        """, pa + [page_size, offset]).fetchall()
+            {base_from} WHERE r.idnroremito IN ({ph}) ORDER BY r.fecharemito DESC
+        """, page_ids)
 
-        ids = tuple(r["idnroremito"] for r in rows)
-        cnt_map2: dict = {}
-        if ids:
-            ph = ",".join("?" * len(ids))
-            for r in conn.execute(
-                f"SELECT idnroremito, COUNT(*) as n, COALESCE(SUM(cantidad),0) as total_pzas FROM ItemDetalle WHERE idnroremito IN ({ph}) GROUP BY idnroremito", ids
-            ).fetchall():
-                cnt_map2[r["idnroremito"]] = (r["n"], r["total_pzas"])
+    ids = [r["idnroremito"] for r in rows]
+    cnt_map2: dict = {}
+    if ids:
+        ph = ",".join("?" * len(ids))
+        for r in access_directo.ejecutar(
+            f"SELECT idnroremito, COUNT(*) as n, SUM(cantidad) as total_pzas FROM ItemDetalle WHERE idnroremito IN ({ph}) GROUP BY idnroremito", ids
+        ):
+            cnt_map2[r["idnroremito"]] = (r["n"], r["total_pzas"] or 0)
 
-        result = []
-        for r in rows:
-            d = dict(r)
-            ic = cnt_map2.get(d["idnroremito"], (0, 0))
-            d["n_items"] = ic[0]; d["total_piezas"] = ic[1]
-            result.append(d)
-        return {"rows": result, "total": total, "page": page, "page_size": page_size,
-                "pages": max(1, (total + page_size - 1) // page_size)}
-    finally:
-        conn.close()
+    result = []
+    for d in rows:
+        ic = cnt_map2.get(d["idnroremito"], (0, 0))
+        d["n_items"] = ic[0]; d["total_piezas"] = ic[1]
+        result.append(d)
+    return {"rows": result, "total": total, "page": page, "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size)}
 
 
 @app.get("/api/remitos/{remito_id}")
 def get_remito_detail(remito_id: int):
-    conn = get_db()
-    try:
-        r = conn.execute("""
-            SELECT r.idnroremito, r.códigocliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
-                   r.fecharemito, r.marcacontrolado, r.observaciones
-            FROM Remitos r JOIN Clientes c ON r.códigocliente = c.códigocliente
-            WHERE r.idnroremito = ?
-        """, (remito_id,)).fetchone()
-        if not r:
-            raise HTTPException(404, f"Remito {remito_id} no encontrado")
+    """Access directo (Fase 1: puro_access media)."""
+    r_rows = access_directo.ejecutar("""
+        SELECT r.idnroremito, r.códigocliente,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
+               r.fecharemito, r.marcacontrolado, r.observaciones
+        FROM Remitos r INNER JOIN Clientes c ON r.códigocliente = c.códigocliente
+        WHERE r.idnroremito = ?
+    """, [remito_id])
+    if not r_rows:
+        raise HTTPException(404, f"Remito {remito_id} no encontrado")
 
-        items = conn.execute("""
-            SELECT d.iditemdetalle, d.cantidad, d.iditemtrabajo,
-                   np.id as pieza_id, np.nombrepieza,
-                   np.códigopiezapuestoporcliente as codigo_pieza
-            FROM ItemDetalle d
-            JOIN PesosDePiezas pp ON d.códpieza = pp.códpieza
-            JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
-            WHERE d.idnroremito = ?
-            GROUP BY d.iditemdetalle
-            ORDER BY np.nombrepieza
-        """, (remito_id,)).fetchall()
+    items = access_directo.ejecutar("""
+        SELECT d.iditemdetalle, d.cantidad, d.iditemtrabajo,
+               np.id as pieza_id, np.nombrepieza,
+               np.códigopiezapuestoporcliente as codigo_pieza
+        FROM (ItemDetalle d
+            INNER JOIN PesosDePiezas pp ON d.códpieza = pp.códpieza)
+            INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
+        WHERE d.idnroremito = ?
+        GROUP BY d.iditemdetalle, d.cantidad, d.iditemtrabajo, np.id, np.nombrepieza, np.códigopiezapuestoporcliente
+        ORDER BY np.nombrepieza
+    """, [remito_id])
 
-        return {"remito": dict(r), "items": [dict(i) for i in items],
-                "raw": _raw(conn, "Remitos", "idnroremito", remito_id)}
-    finally:
-        conn.close()
+    return {"remito": r_rows[0], "items": items,
+            "raw": _raw("Remitos", "idnroremito", remito_id)}
 
 
 # ── Piezas ────────────────────────────────────────────────────────────────────
@@ -5714,38 +6390,40 @@ def get_piezas(
     page:      int            = Query(1, ge=1),
     page_size: int            = Query(50, ge=1, le=200),
 ):
-    conn = get_db()
-    try:
-        wp, pa = [], []
-        if cliente:
-            wp.append("np.códcliente = ?"); pa.append(cliente)
-        for term in search:
-            s = f"%{term.strip()}%"
-            wp.append(
-                "(np.nombrepieza LIKE ? OR np.códigopiezapuestoporcliente LIKE ?"
-                " OR c.códigocliente LIKE ? OR c.nombrecliente LIKE ? OR c.nombrefantasía LIKE ?)"
-            )
-            pa.extend([s, s, s, s, s])
-        if habilitado is not None:
-            wp.append("np.habilitado = ?"); pa.append(1 if habilitado else 0)
-        where = ("WHERE " + " AND ".join(wp)) if wp else ""
-        base = "FROM NombreDePiezas np LEFT JOIN Clientes c ON np.códcliente = c.códigocliente"
+    """Access directo (Fase 1: puro_access media) -- mismo patrón de
+    paginación en Python que get_pedidos (sin OFFSET en Jet)."""
+    wp, pa = [], []
+    if cliente:
+        wp.append("np.códcliente = ?"); pa.append(cliente)
+    for term in search:
+        s = f"%{term.strip()}%"
+        wp.append(
+            "(np.nombrepieza LIKE ? OR np.códigopiezapuestoporcliente LIKE ?"
+            " OR c.códigocliente LIKE ? OR c.nombrecliente LIKE ? OR c.nombrefantasía LIKE ?)"
+        )
+        pa.extend([s, s, s, s, s])
+    if habilitado is not None:
+        wp.append("np.habilitado = ?"); pa.append(bool(habilitado))
+    where = ("WHERE " + " AND ".join(wp)) if wp else ""
+    base_from = "FROM NombreDePiezas np LEFT JOIN Clientes c ON np.códcliente = c.códigocliente"
 
-        total = conn.execute(f"SELECT COUNT(*) {base} {where}", pa).fetchone()[0]
-        offset = (page - 1) * page_size
-        rows = conn.execute(f"""
+    page_ids, total = _paginar_access(
+        f"SELECT np.id {base_from} {where} ORDER BY np.nombrepieza", pa, "id", page, page_size,
+    )
+    rows = []
+    if page_ids:
+        ph = ",".join("?" * len(page_ids))
+        rows = access_directo.ejecutar(f"""
             SELECT np.id, np.códcliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                   IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
                    np.códigopiezapuestoporcliente as codigo_pieza,
                    np.nombrepieza, np.tipofacturación, np.habilitado,
                    np.pesoestablecido, np.especificacionmaterial
-            {base} {where} ORDER BY np.nombrepieza LIMIT ? OFFSET ?
-        """, pa + [page_size, offset]).fetchall()
+            {base_from} WHERE np.id IN ({ph}) ORDER BY np.nombrepieza
+        """, page_ids)
 
-        return {"rows": [dict(r) for r in rows], "total": total, "page": page, "page_size": page_size,
-                "pages": max(1, (total + page_size - 1) // page_size)}
-    finally:
-        conn.close()
+    return {"rows": rows, "total": total, "page": page, "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size)}
 
 
 # ── Modelos ───────────────────────────────────────────────────────────────────
@@ -5758,48 +6436,57 @@ def get_modelos(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    conn = get_db()
-    try:
-        wp, pa = [], []
-        if cliente:
-            wp.append("m.códigodueño = ?"); pa.append(cliente)
-        for term in search:
-            s = f"%{term.strip()}%"
-            wp.append("(m.nombremodelo LIKE ? OR m.descripciónmodelo LIKE ? OR CAST(m.códigomodelo AS TEXT) LIKE ? OR m.códigomodelopuestoporcliente LIKE ? OR c.códigocliente LIKE ? OR c.nombrecliente LIKE ? OR c.nombrefantasía LIKE ?)")
-            pa.extend([s, s, s, s, s, s, s])
-        if habilitado is not None:
-            wp.append("m.habilitado = ?"); pa.append(1 if habilitado else 0)
-        where = ("WHERE " + " AND ".join(wp)) if wp else ""
-        base = """FROM Modelos m
-            LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente
+    """Access directo (Fase 1: puro_access media) -- mismo patrón de
+    paginación en Python que get_pedidos (sin OFFSET en Jet)."""
+    wp, pa = [], []
+    if cliente:
+        wp.append("m.códigodueño = ?"); pa.append(cliente)
+    for term in search:
+        s = f"%{term.strip()}%"
+        wp.append("(m.nombremodelo LIKE ? OR m.descripciónmodelo LIKE ? OR CStr(m.códigomodelo) LIKE ? OR m.códigomodelopuestoporcliente LIKE ? OR c.códigocliente LIKE ? OR c.nombrecliente LIKE ? OR c.nombrefantasía LIKE ?)")
+        pa.extend([s, s, s, s, s, s, s])
+    if habilitado is not None:
+        wp.append("m.habilitado = ?"); pa.append(bool(habilitado))
+    where = ("WHERE " + " AND ".join(wp)) if wp else ""
+    base_from = """FROM (Modelos m
+            LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente)
             LEFT JOIN TiposModelo tm ON m.tipomodelo = tm.tipomodelo"""
 
-        total = conn.execute(f"SELECT COUNT(*) {base} {where}", pa).fetchone()[0]
-        offset = (page - 1) * page_size
-        rows = conn.execute(f"""
+    page_ids, total = _paginar_access(
+        f"SELECT m.códigomodelo {base_from} {where} ORDER BY m.existencia DESC, m.nombremodelo",
+        pa, "códigomodelo", page, page_size,
+    )
+    rows = []
+    if page_ids:
+        ph = ",".join("?" * len(page_ids))
+        rows = access_directo.ejecutar(f"""
             SELECT m.códigomodelo, m.códigodueño,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                   IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
                    m.códigomodelopuestoporcliente as codigo_cliente,
                    m.nombremodelo, m.descripciónmodelo,
                    tm.nombretipomodelo as tipo_label,
                    m.existencia, m.habilitado, m.fechaultimomovimiento
-            {base} {where}
-            ORDER BY m.existencia DESC, m.nombremodelo LIMIT ? OFFSET ?
-        """, pa + [page_size, offset]).fetchall()
+            {base_from}
+            WHERE m.códigomodelo IN ({ph})
+            ORDER BY m.existencia DESC, m.nombremodelo
+        """, page_ids)
 
-        return {"rows": [dict(r) for r in rows], "total": total, "page": page, "page_size": page_size,
-                "pages": max(1, (total + page_size - 1) // page_size)}
-    finally:
-        conn.close()
+    return {"rows": rows, "total": total, "page": page, "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size)}
 
 
 @app.get("/api/modelos/{modelo_id}")
-def get_modelo_detail(modelo_id: int):
+def get_modelo_detail(modelo_id: int, user: Optional[dict] = Depends(_get_auth_user_optional)):
+    """Mixto (Fase 1): Modelos/Piezas/Movimientos/Fotos vienen de Access
+    directo; _pieza_peso_real y _dato_oculto_info son tablas propias de
+    GNC_API sin equivalente en Access -- conn sigue abierta solo para esas
+    dos, nunca para una tabla de Access."""
+    es_admin = bool(user and user.get("is_admin"))
     conn = get_db()
     try:
-        m = conn.execute("""
+        m_rows = access_directo.ejecutar("""
             SELECT m.códigomodelo, m.códigodueño,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                   IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
                    m.códigomodelopuestoporcliente as codigo_cliente,
                    m.nombremodelo, m.descripciónmodelo,
                    tm.nombretipomodelo as tipo_label,
@@ -5807,49 +6494,71 @@ def get_modelo_detail(modelo_id: int):
                    m.noyeríapasta, m.noyeríashell, m.noyeríafenólica,
                    m.fechaultimomovimiento, m.ultimomovimientomodelo,
                    m.documentoultimomovimiento
-            FROM Modelos m
-            LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente
-            LEFT JOIN TiposModelo tm ON m.tipomodelo = tm.tipomodelo
+            FROM (Modelos m
+                LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente)
+                LEFT JOIN TiposModelo tm ON m.tipomodelo = tm.tipomodelo
             WHERE m.códigomodelo = ?
-        """, (modelo_id,)).fetchone()
-        if not m:
+        """, [modelo_id])
+        if not m_rows:
             raise HTTPException(404, f"Modelo {modelo_id} no encontrado")
 
-        piezas = conn.execute("""
+        piezas_dicts = access_directo.ejecutar("""
             SELECT np.id as pieza_id, np.nombrepieza,
                    np.códigopiezapuestoporcliente as codigo_pieza, np.habilitado
             FROM PiezasPorModelo pm
-            JOIN NombreDePiezas np ON pm.códpieza = np.id
+            INNER JOIN NombreDePiezas np ON pm.códpieza = np.id
             WHERE pm.códmodelo = ?
             ORDER BY np.nombrepieza
-        """, (modelo_id,)).fetchall()
+        """, [modelo_id])
+        for d in piezas_dicts:
+            existe_archivo = _pieza_foto_path(d["pieza_id"]).exists()
+            oculta = _dato_oculto_info(conn, "pieza", d["pieza_id"]) if existe_archivo else None
+            d["foto_existe"] = existe_archivo and (es_admin or not oculta)
+            d["foto_oculta"] = oculta if es_admin else None
+            peso_fila = conn.execute(
+                "SELECT peso_kg FROM _pieza_peso_real WHERE pieza_id=?", (d["pieza_id"],)
+            ).fetchone()
+            peso_oculto = _dato_oculto_info(conn, "pieza_peso", d["pieza_id"]) if peso_fila else None
+            d["peso_kg"] = peso_fila["peso_kg"] if peso_fila and (es_admin or not peso_oculto) else None
+            d["peso_oculto"] = peso_oculto if es_admin else None
 
-        movimientos = conn.execute("""
-            SELECT m.fechaoperación, UPPER(m.operación) as operación,
-                   COALESCE(t.descripcion, UPPER(m.operación)) as operacion_desc,
-                   m.observaciones
-            FROM MovimientoModelos m
-            LEFT JOIN TiposOperacionModelo t ON UPPER(m.operación) = t.codigo
-            WHERE m.códigomodelo = ?
-            ORDER BY m.fechaoperación DESC LIMIT 30
-        """, (modelo_id,)).fetchall()
+        # MovimientoModelos es de Access; TiposOperacionModelo es una tabla
+        # propia (CREATE TABLE IF NOT EXISTS sin prefijo "_", excepción a la
+        # convención -- ver gotcha en memoria) -- no se pueden cruzar en una
+        # sola consulta porque viven en bases distintas, se resuelve el
+        # lookup acá en vez de con un JOIN.
+        movimientos = access_directo.ejecutar("""
+            SELECT TOP 30 mm.fechaoperación, UCase(mm.operación) as operación, mm.observaciones
+            FROM MovimientoModelos mm
+            WHERE mm.códigomodelo = ?
+            ORDER BY mm.fechaoperación DESC
+        """, [modelo_id])
+        tipos_op = {
+            r["codigo"]: r["descripcion"]
+            for r in conn.execute("SELECT codigo, descripcion FROM TiposOperacionModelo").fetchall()
+        }
+        for d in movimientos:
+            d["operacion_desc"] = tipos_op.get(d["operación"], d["operación"])
 
-        fotos = conn.execute(
-            """SELECT idfoto, enlacefotomodelo, enlacefotooriginal, comentario
-               FROM FotosDeModelos
-               WHERE códigomodelo = ? AND (habilitada = 'True' OR habilitada = 1)
-               ORDER BY idfoto""",
-            (modelo_id,)
-        ).fetchall()
+        fotos = access_directo.ejecutar("""
+            SELECT idfoto, enlacefotomodelo, enlacefotooriginal, comentario
+            FROM FotosDeModelos
+            WHERE códigomodelo = ? AND habilitada = True
+            ORDER BY idfoto
+        """, [modelo_id])
 
+        existe_foto_subida = _modelo_foto_subida_path(modelo_id).exists()
+        oculta_modelo = _dato_oculto_info(conn, "modelo", modelo_id) if existe_foto_subida else None
         return {
-            "modelo": dict(m),
-            "piezas": [dict(r) for r in piezas],
-            "movimientos": [dict(r) for r in movimientos],
-            "fotos": [dict(r) for r in fotos],
+            "modelo": m_rows[0],
+            "piezas": piezas_dicts,
+            "movimientos": movimientos,
+            "fotos": fotos,
             "fotos_count": len(fotos),
             "fotos_disponibles": bool(FOTOS_MODELOS_PATHS),
-            "raw": _raw(conn, "Modelos", "códigomodelo", modelo_id),
+            "foto_subida_existe": existe_foto_subida and (es_admin or not oculta_modelo),
+            "foto_subida_oculta": oculta_modelo if es_admin else None,
+            "raw": _raw("Modelos", "códigomodelo", modelo_id),
         }
     finally:
         conn.close()
@@ -5862,54 +6571,52 @@ def get_modelo_nav(
     search: Optional[str] = Query(None),
     habilitado: Optional[bool] = Query(None),
 ):
-    conn = get_db()
-    try:
-        wp, pa = [], []
-        if cliente:
-            wp.append("m.códigodueño = ?"); pa.append(cliente)
-        if search:
-            s = f"%{search.strip()}%"
-            wp.append("(m.nombremodelo LIKE ? OR m.descripciónmodelo LIKE ? OR CAST(m.códigomodelo AS TEXT) LIKE ? OR m.códigomodelopuestoporcliente LIKE ?)")
-            pa.extend([s, s, s, s])
-        if habilitado is not None:
-            wp.append("m.habilitado = ?"); pa.append(1 if habilitado else 0)
-        where = ("WHERE " + " AND ".join(wp)) if wp else ""
-        row = conn.execute(f"""
-            WITH ordered AS (
-                SELECT m.códigomodelo,
-                       LAG(m.códigomodelo)  OVER (ORDER BY m.existencia DESC, m.nombremodelo) AS prev_id,
-                       LEAD(m.códigomodelo) OVER (ORDER BY m.existencia DESC, m.nombremodelo) AS next_id,
-                       ROW_NUMBER()         OVER (ORDER BY m.existencia DESC, m.nombremodelo) AS position,
-                       COUNT(*)             OVER ()                                           AS total
-                FROM Modelos m
-                LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente
-                {where}
-            )
-            SELECT prev_id, next_id, position, total FROM ordered WHERE códigomodelo = ?
-        """, pa + [modelo_id]).fetchone()
-        if not row:
-            return {"prev_id": None, "next_id": None, "position": None, "total": 0}
-        return dict(row)
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access media) -- sin funciones de
+    ventana (Jet no las tiene): se trae solo el id en el orden correcto y
+    se calcula anterior/siguiente/posición/total por índice en Python."""
+    wp, pa = [], []
+    if cliente:
+        wp.append("m.códigodueño = ?"); pa.append(cliente)
+    if search:
+        s = f"%{search.strip()}%"
+        wp.append("(m.nombremodelo LIKE ? OR m.descripciónmodelo LIKE ? OR CStr(m.códigomodelo) LIKE ? OR m.códigomodelopuestoporcliente LIKE ?)")
+        pa.extend([s, s, s, s])
+    if habilitado is not None:
+        wp.append("m.habilitado = ?"); pa.append(bool(habilitado))
+    where = ("WHERE " + " AND ".join(wp)) if wp else ""
+    rows = access_directo.ejecutar(f"""
+        SELECT m.códigomodelo
+        FROM Modelos m
+        LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente
+        {where}
+        ORDER BY m.existencia DESC, m.nombremodelo
+    """, pa)
+    ids = [r["códigomodelo"] for r in rows]
+    total = len(ids)
+    if modelo_id not in ids:
+        return {"prev_id": None, "next_id": None, "position": None, "total": total}
+    pos = ids.index(modelo_id)
+    return {
+        "prev_id": ids[pos - 1] if pos > 0 else None,
+        "next_id": ids[pos + 1] if pos < total - 1 else None,
+        "position": pos + 1,
+        "total": total,
+    }
 
 
 @app.get("/api/piezas/{pieza_id}/modelos")
 def get_modelos_for_pieza(pieza_id: int):
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT m.códigomodelo, m.nombremodelo,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre
-            FROM PiezasPorModelo pm
-            JOIN Modelos m ON pm.códmodelo = m.códigomodelo
+    """Access directo (Fase 1: puro_access media) -- COALESCE(a,b) de dos
+    columnas se traduce a IIF(a IS NULL, b, a), Jet no tiene COALESCE."""
+    return access_directo.ejecutar("""
+        SELECT m.códigomodelo, m.nombremodelo,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre
+        FROM (PiezasPorModelo pm
+            INNER JOIN Modelos m ON pm.códmodelo = m.códigomodelo)
             LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente
-            WHERE pm.códpieza = ?
-            ORDER BY m.nombremodelo
-        """, (pieza_id,)).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+        WHERE pm.códpieza = ?
+        ORDER BY m.nombremodelo
+    """, [pieza_id])
 
 
 @app.get("/api/fotos/modelos/{filename}")
@@ -5935,123 +6642,124 @@ def get_fundiciones(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    conn = get_db()
-    try:
-        wp, pa = [], []
-        if año:
-            wp.append("strftime('%Y', fpf.fecha) = ?"); pa.append(str(año))
-        if cerrada is not None:
-            wp.append("f.planillacerrada = ?"); pa.append("True" if cerrada else "False")
-        for term in search:
-            wp.append("CAST(f.códfundición AS TEXT) LIKE ?"); pa.append(f"%{term.strip()}%")
-        where = ("WHERE " + " AND ".join(wp)) if wp else ""
-        base = """FROM Fundiciones f
-            LEFT JOIN (SELECT códfundición, MIN(fecha) as fecha FROM FundiciónPorFecha GROUP BY códfundición) fpf
-              ON f.códfundición = fpf.códfundición"""
+    """Access directo (Fase 1: puro_access media) -- mismo patrón de
+    paginación en Python que get_pedidos (sin OFFSET en Jet); `cerrada` va
+    como booleano nativo (Access), no como texto 'True'/'False'."""
+    wp, pa = [], []
+    if año:
+        wp.append("Year(fpf.fecha) = ?"); pa.append(año)
+    if cerrada is not None:
+        wp.append("f.planillacerrada = ?"); pa.append(bool(cerrada))
+    for term in search:
+        wp.append("CStr(f.códfundición) LIKE ?"); pa.append(f"%{term.strip()}%")
+    where = ("WHERE " + " AND ".join(wp)) if wp else ""
+    base_from = """FROM Fundiciones f
+            LEFT JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf
+              ON fpf.cf = Format(f.códfundición, "000000")"""
 
-        total = conn.execute(f"SELECT COUNT(*) {base} {where}", pa).fetchone()[0]
-        offset = (page - 1) * page_size
-        rows = conn.execute(f"""
+    page_ids, total = _paginar_access(
+        f"SELECT f.códfundición {base_from} {where} ORDER BY fpf.fecha DESC", pa, "códfundición", page, page_size,
+    )
+    rows = []
+    if page_ids:
+        ph = ",".join("?" * len(page_ids))
+        rows = access_directo.ejecutar(f"""
             SELECT f.códfundición, fpf.fecha, f.horastallerefectivos,
                    f.planillacerrada, f.kgdevol
-            {base} {where} ORDER BY fpf.fecha DESC LIMIT ? OFFSET ?
-        """, pa + [page_size, offset]).fetchall()
+            {base_from}
+            WHERE f.códfundición IN ({ph}) ORDER BY fpf.fecha DESC
+        """, page_ids)
 
-        fids = tuple(r["códfundición"] for r in rows)
-        item_cnt: dict = {}
-        if fids:
-            ph = ",".join("?" * len(fids))
-            for r in conn.execute(
-                f'SELECT códfundición, COUNT(*) as n, COALESCE(SUM(cantidadmoldeada),0) as total '
-                f'FROM "ItemProducción" WHERE códfundición IN ({ph}) GROUP BY códfundición', fids
-            ).fetchall():
-                item_cnt[r["códfundición"]] = (r["n"], r["total"])
+    fids = [r["códfundición"] for r in rows]
+    item_cnt: dict = {}
+    if fids:
+        ph = ",".join("?" * len(fids))
+        for r in access_directo.ejecutar(
+            f"SELECT códfundición, COUNT(*) as n, SUM(cantidadmoldeada) as total "
+            f"FROM ItemProducción WHERE códfundición IN ({ph}) GROUP BY códfundición", fids
+        ):
+            item_cnt[r["códfundición"]] = (r["n"], r["total"] or 0)
 
-        result = []
-        for r in rows:
-            d = dict(r)
-            ic = item_cnt.get(d["códfundición"], (0, 0))
-            d["n_items"] = ic[0]; d["total_moldeadas"] = ic[1]
-            result.append(d)
+    result = []
+    for d in rows:
+        ic = item_cnt.get(d["códfundición"], (0, 0))
+        d["n_items"] = ic[0]; d["total_moldeadas"] = ic[1]
+        result.append(d)
 
-        return {"rows": result, "total": total, "page": page, "page_size": page_size,
-                "pages": max(1, (total + page_size - 1) // page_size)}
-    finally:
-        conn.close()
+    return {"rows": result, "total": total, "page": page, "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size)}
 
 
 @app.get("/api/fundiciones/mensual")
 def get_fundiciones_mensual(meses: int = Query(default=12, ge=3, le=36)):
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT strftime('%Y-%m', fpf.fecha)        as mes,
-                   COUNT(DISTINCT f.códfundición)      as n_coladas,
-                   SUM(f.horastallerefectivos)         as hs_efectivas,
-                   SUM(f.horastalleragencia)           as hs_agencia,
-                   SUM(f.horasnoproductivas)           as hs_no_productivas,
-                   SUM(f.kgarenascrap)                 as kg_scrap,
-                   SUM(f.kgdevol)                      as kg_devol
-            FROM Fundiciones f
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf.códfundición = f.códfundición
-            WHERE fpf.fecha IS NOT NULL
-              AND strftime('%Y-%m', fpf.fecha) <= strftime('%Y-%m', 'now')
-            GROUP BY mes
-            ORDER BY mes DESC
-            LIMIT ?
-        """, (meses,)).fetchall()
-        return {"meses": [dict(r) for r in reversed(list(rows))]}
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access media) -- COUNT(DISTINCT ...) no
+    existe en Jet, pero no hace falta: el join con fpf ya colapsa a una fila
+    por códfundición (su propio GROUP BY), así que COUNT(*) da exactamente
+    lo mismo acá. ORDER BY/GROUP BY van con la expresión real, no el alias
+    (ni siquiera para un alias no agregado como Format(...)->mes)."""
+    rows = access_directo.ejecutar(f"""
+        SELECT TOP {int(meses)} Format(fpf.fecha, 'yyyy-mm') as mes,
+               COUNT(*) as n_coladas,
+               SUM(f.horastallerefectivos) as hs_efectivas,
+               SUM(f.horastalleragencia) as hs_agencia,
+               SUM(f.horasnoproductivas) as hs_no_productivas,
+               SUM(f.kgarenascrap) as kg_scrap,
+               SUM(f.kgdevol) as kg_devol
+        FROM Fundiciones f
+        INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(f.códfundición, "000000")
+        WHERE fpf.fecha IS NOT NULL
+          AND Format(fpf.fecha, 'yyyy-mm') <= Format(Now(), 'yyyy-mm')
+        GROUP BY Format(fpf.fecha, 'yyyy-mm')
+        ORDER BY Format(fpf.fecha, 'yyyy-mm') DESC
+    """)
+    return {"meses": list(reversed(rows))}
 
 
 @app.get("/api/fundiciones/{fund_id}")
 def get_fundicion_detail(fund_id: int):
-    conn = get_db()
-    try:
-        f = conn.execute("""
-            SELECT f.códfundición, fpf.fecha, f.horastallerefectivos,
-                   f.horastalleragencia, f.horasnoproductivas,
-                   f.planillacerrada, f.planillaimpresa,
-                   f.kgdevol, f.kgarenascrap, f.nrocrisol, f.nrocampaña
-            FROM Fundiciones f
-            LEFT JOIN (SELECT códfundición, MIN(fecha) as fecha FROM FundiciónPorFecha GROUP BY códfundición) fpf
-              ON f.códfundición = fpf.códfundición
-            WHERE f.códfundición = ?
-        """, (fund_id,)).fetchone()
-        if not f:
-            raise HTTPException(404, f"Fundición {fund_id} no encontrada")
+    """Access directo (Fase 1: puro_access media)."""
+    f_rows = access_directo.ejecutar("""
+        SELECT f.códfundición, fpf.fecha, f.horastallerefectivos,
+               f.horastalleragencia, f.horasnoproductivas,
+               f.planillacerrada, f.planillaimpresa,
+               f.kgdevol, f.kgarenascrap, f.nrocrisol, f.nrocampaña
+        FROM Fundiciones f
+        LEFT JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf
+          ON fpf.cf = Format(f.códfundición, "000000")
+        WHERE f.códfundición = ?
+    """, [fund_id])
+    if not f_rows:
+        raise HTTPException(404, f"Fundición {fund_id} no encontrada")
 
-        items = conn.execute("""
-            SELECT ip.iditemproducción, ip.cantidadmoldeada, ip.cantidadaprobada,
-                   np.id as pieza_id, np.nombrepieza,
-                   np.códigopiezapuestoporcliente as codigo_pieza
-            FROM "ItemProducción" ip
-            JOIN PesosDePiezas pp ON ip.códpieza = pp.códpieza
-            JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
-            WHERE ip.códfundición = ?
-            GROUP BY ip.iditemproducción
-            ORDER BY np.nombrepieza
-        """, (fund_id,)).fetchall()
+    items = access_directo.ejecutar("""
+        SELECT ip.iditemproducción, ip.cantidadmoldeada, ip.cantidadaprobada,
+               np.id as pieza_id, np.nombrepieza,
+               np.códigopiezapuestoporcliente as codigo_pieza
+        FROM (ItemProducción ip
+            INNER JOIN PesosDePiezas pp ON ip.códpieza = pp.códpieza)
+            INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
+        WHERE ip.códfundición = ?
+        GROUP BY ip.iditemproducción, ip.cantidadmoldeada, ip.cantidadaprobada,
+                 np.id, np.nombrepieza, np.códigopiezapuestoporcliente
+        ORDER BY np.nombrepieza
+    """, [fund_id])
 
-        mat = conn.execute("""
-            SELECT m.norma as material_nombre,
-                   im.morfologíagrafito, im.matriz,
-                   im.carbono, im.silicio, im.manganeso, im.fósforo, im.azufre,
-                   im.valorresistencia, im.valoralargamiento, im.fechaaprobación
-            FROM InformesMateriales im
-            LEFT JOIN Materiales m ON im.códmaterial = m.especificaciónmaterial
-            WHERE im.códfundición = ?
-        """, (fund_id,)).fetchone()
+    mat_rows = access_directo.ejecutar("""
+        SELECT m.norma as material_nombre,
+               im.morfologíagrafito, im.matriz,
+               im.carbono, im.silicio, im.manganeso, im.fósforo, im.azufre,
+               im.valorresistencia, im.valoralargamiento, im.fechaaprobación
+        FROM InformesMateriales im
+        LEFT JOIN Materiales m ON im.códmaterial = CStr(m.especificaciónmaterial)
+        WHERE im.códfundición = ?
+    """, [fund_id])
 
-        return {
-            "fundicion": dict(f),
-            "items": [dict(r) for r in items],
-            "material": dict(mat) if mat else None,
-            "raw": _raw(conn, "Fundiciones", "códfundición", fund_id),
-        }
-    finally:
-        conn.close()
+    return {
+        "fundicion": f_rows[0],
+        "items": items,
+        "material": mat_rows[0] if mat_rows else None,
+        "raw": _raw("Fundiciones", "códfundición", fund_id),
+    }
 
 
 # ── Documentos ────────────────────────────────────────────────────────────────
@@ -6065,39 +6773,45 @@ def get_documentos(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    conn = get_db()
-    try:
-        wp, pa = [], []
-        if año:
-            wp.append("strftime('%Y', d.fechaemisión) = ?"); pa.append(str(año))
-        if cliente:
-            wp.append("d.códigocliente = ?"); pa.append(cliente)
-        if tipo:
-            wp.append("d.idtipodoc = ?"); pa.append(tipo)
-        for term in search:
-            s = f"%{term.strip()}%"
-            wp.append("(d.descripción LIKE ? OR d.nrodoc LIKE ? OR COALESCE(c.nombrefantasía, c.nombrecliente) LIKE ? OR d.códigocliente LIKE ?)")
-            pa.extend([s, s, s, s])
-        where = ("WHERE " + " AND ".join(wp)) if wp else ""
-        base = """FROM Documentos d
-            LEFT JOIN Clientes c ON d.códigocliente = c.códigocliente
-            LEFT JOIN TiposDocumento td ON d.idtipodoc = td.idtipodoc"""
-
-        total = conn.execute(f"SELECT COUNT(*) {base} {where}", pa).fetchone()[0]
-        offset = (page - 1) * page_size
-        rows = conn.execute(f"""
+    wp, params = [], []
+    if año:
+        wp.append("Year(d.fechaemisión) = ?")
+        params.append(año)
+    if cliente:
+        wp.append("d.códigocliente = ?")
+        params.append(cliente)
+    if tipo:
+        wp.append("d.idtipodoc = ?")
+        params.append(tipo)
+    nombre_cliente = "IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía)"
+    for term in search:
+        s = f"%{term.strip()}%"
+        wp.append(f"""(d.descripción LIKE ? OR (d.nrodoc & '') LIKE ?
+                    OR {nombre_cliente} LIKE ? OR d.códigocliente LIKE ?)""")
+        params.extend([s] * 4)
+    where = "WHERE " + " AND ".join(wp) if wp else ""
+    base = """FROM (Documentos d
+        LEFT JOIN Clientes c ON d.códigocliente = c.códigocliente)
+        LEFT JOIN TiposDocumento td ON d.idtipodoc = td.idtipodoc"""
+    orden = "ORDER BY d.fechaemisión DESC, d.iddoc DESC"
+    ids, total = _paginar_access(
+        f"SELECT d.iddoc {base} {where} {orden}", params, "iddoc", page, page_size,
+    )
+    rows = []
+    if ids:
+        ph = ",".join("?" * len(ids))
+        rows = access_directo.ejecutar(f"""
             SELECT d.iddoc, d.nrodoc, d.fechaemisión,
                    td.inictipodoc as tipo_abrev, td.nomtipodoc as tipo_label,
-                   d.códigocliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                   d.códigocliente, {nombre_cliente} as cliente_nombre,
                    d.descripción, d.fechacierre, d.ok
-            {base} {where} ORDER BY d.fechaemisión DESC LIMIT ? OFFSET ?
-        """, pa + [page_size, offset]).fetchall()
-
-        return {"rows": [dict(r) for r in rows], "total": total, "page": page, "page_size": page_size,
-                "pages": max(1, (total + page_size - 1) // page_size)}
-    finally:
-        conn.close()
+            {base} WHERE d.iddoc IN ({ph}) {orden}
+        """, ids)
+        for row in rows:
+            if row["ok"] is not None:
+                row["ok"] = str(row["ok"])
+    return {"rows": rows, "total": total, "page": page, "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size)}
 
 
 # ── Personal ───────────────────────────────────────────────────────────────────
@@ -6173,12 +6887,12 @@ def get_personal(
 ):
     conn = get_db()
     try:
+        _cargar_responsables_access(conn)
         fecha_hasta = date_cls.fromisoformat(hasta) if hasta else date_cls.today()
         # N months back: subtract meses from (year*12 + month)
         total_m = fecha_hasta.year * 12 + fecha_hasta.month - meses
         fecha_desde = date_cls((total_m - 1) // 12, (total_m - 1) % 12 + 1, 1)
         f_desde = fecha_desde.isoformat()
-        f_hasta = fecha_hasta.isoformat()
 
         wdev = "" if desvinculados else "AND COALESCE(pe.sector, r.codsector) <> 97"
         rows = conn.execute(f"""
@@ -6192,32 +6906,12 @@ def get_personal(
                    COALESCE(pe.legajo, '')          AS legajo,
                    COALESCE(pe.apellido, '')         AS ext_apellido,
                    COALESCE(pe.nombre, '')           AS ext_nombre,
-                   COALESCE(SUM(
-                       CASE WHEN substr(h.fecha,1,10) BETWEEN ? AND ?
-                                 AND h.horastrabajadas > 0
-                            THEN h.horastrabajadas END
-                   ), 0) AS hs_periodo,
-                   COALESCE(SUM(
-                       CASE WHEN h.horastrabajadas > 0
-                            THEN h.horastrabajadas END
-                   ), 0) AS hs_total,
-                   COUNT(DISTINCT
-                       CASE WHEN substr(h.fecha,1,10) BETWEEN ? AND ?
-                                 AND h.horastrabajadas > 0
-                            THEN substr(h.fecha,1,7) END
-                   ) AS n_periodos,
-                   MAX(
-                       CASE WHEN h.horastrabajadas > 0
-                            THEN substr(h.fecha,1,10) END
-                   ) AS ultimo_registro,
                    COALESCE(aus.aus_enf, 0) AS aus_enf,
                    COALESCE(aus.aus_fca, 0) AS aus_fca,
                    COALESCE(aus.aus_fsa, 0) AS aus_fsa,
                    COALESCE(aus.aus_acc, 0) AS aus_acc
-            FROM _v_responsables r
+            FROM temp._v_responsables r
             LEFT JOIN _personal_ext pe ON pe.access_id = r.codigoresponsable
-            LEFT JOIN HorasPorFecha h
-                   ON h."códigoresponsable" = r.codigoresponsable
             LEFT JOIN (
                 SELECT access_id,
                        SUM(enfermedad)      AS aus_enf,
@@ -6225,7 +6919,7 @@ def get_personal(
                        SUM(falta_sin_aviso) AS aus_fsa,
                        SUM(accidente)       AS aus_acc
                 FROM _personal_ausentismo
-                WHERE fecha LIKE strftime('%Y','now') || '-%'
+                WHERE fecha LIKE ?
                 GROUP BY access_id
             ) aus ON aus.access_id = r.codigoresponsable
             WHERE (r.codigoresponsable BETWEEN 1 AND 2000 OR pe.access_id IS NOT NULL)
@@ -6235,15 +6929,41 @@ def get_personal(
                    'AgenciaAdmin','IRAM','Batiplane')
               {wdev}
             GROUP BY r.codigoresponsable
-            ORDER BY hs_periodo DESC, r.apellidoynombre
-        """, (f_desde, f_hasta, f_desde, f_hasta)).fetchall()
+            ORDER BY r.apellidoynombre
+        """, (f"{date_cls.today().year}-%",)).fetchall()
+        totales = {
+            r["id"]: r for r in access_directo.ejecutar("""
+                SELECT códigoresponsable AS id, Sum(horastrabajadas) AS horas,
+                       Format(Max(fecha), 'yyyy-mm-dd') AS ultimo
+                FROM HorasPorFecha WHERE horastrabajadas > 0
+                GROUP BY códigoresponsable
+            """)
+        }
+        horas_periodo: dict[int, list[float]] = {}
+        for r in access_directo.ejecutar("""
+            SELECT códigoresponsable AS id, Format(fecha, 'yyyy-mm') AS mes,
+                   Sum(horastrabajadas) AS horas
+            FROM HorasPorFecha
+            WHERE horastrabajadas > 0 AND fecha >= CDate(?) AND fecha < CDate(?)
+            GROUP BY códigoresponsable, Format(fecha, 'yyyy-mm')
+        """, [f_desde, (fecha_hasta + timedelta(days=1)).isoformat()]):
+            horas_periodo.setdefault(r["id"], []).append(r["horas"])
+        personas = []
+        for r in rows:
+            total = totales.get(r["id"], {})
+            horas = horas_periodo.get(r["id"], [])
+            personas.append({
+                **dict(r), "hs_periodo": sum(horas), "hs_total": total.get("horas", 0),
+                "n_periodos": len(horas), "ultimo_registro": total.get("ultimo") or None,
+            })
+        personas.sort(key=lambda r: r["hs_periodo"], reverse=True)
         snames = _sector_names(conn)
         aus_anio = fecha_hasta.year
         return [
             {**dict(r),
              "sector_nombre": snames.get(r["sector"], str(r["sector"])),
              "aus_anio": aus_anio}
-            for r in rows
+            for r in personas
         ]
     finally:
         conn.close()
@@ -6253,6 +6973,7 @@ def get_personal(
 def get_personal_detail(persona_id: int, periodos: int = Query(default=36)):
     conn = get_db()
     try:
+        _cargar_responsables_access(conn)
         p = conn.execute("""
             SELECT r.codigoresponsable AS id,
                    r.apellidoynombre  AS nombre,
@@ -6265,23 +6986,26 @@ def get_personal_detail(persona_id: int, periodos: int = Query(default=36)):
                    COALESCE(pe.apellido, '') AS ext_apellido,
                    COALESCE(pe.nombre, '')   AS ext_nombre,
                    pe.sector                 AS sector_override
-            FROM _v_responsables r
+            FROM temp._v_responsables r
             LEFT JOIN _personal_ext pe ON pe.access_id = r.codigoresponsable
             WHERE r.codigoresponsable = ?
         """, (persona_id,)).fetchone()
         if not p:
             raise HTTPException(404, f"Persona {persona_id} no encontrada")
 
-        hist = conn.execute("""
-            SELECT substr(fecha, 1, 7) AS mes,
-                   MAX(substr(fecha, 1, 10)) AS fecha_registro,
-                   SUM(horastrabajadas) AS hs
+        hist = access_directo.ejecutar("""
+            SELECT Format(fecha, 'yyyy-mm') AS mes,
+                   Format(Max(fecha), 'yyyy-mm-dd') AS fecha_registro,
+                   Sum(horastrabajadas) AS hs
             FROM HorasPorFecha
-            WHERE "códigoresponsable" = ? AND horastrabajadas > 0
-            GROUP BY mes ORDER BY mes DESC LIMIT ?
-        """, (persona_id, periodos)).fetchall()
-
-        historial = list(reversed([dict(h) for h in hist]))
+            WHERE códigoresponsable = ? AND horastrabajadas > 0
+            GROUP BY Format(fecha, 'yyyy-mm')
+            ORDER BY Format(fecha, 'yyyy-mm') DESC
+        """, [persona_id])
+        historial = list(reversed(hist[:periodos] if periodos >= 0 else hist))
+        for h in historial:
+            h["mes"] = h["mes"] or None
+            h["fecha_registro"] = h["fecha_registro"] or None
         total_hs = sum(h["hs"] for h in historial)
         avg_hs = round(total_hs / len(historial), 1) if historial else 0
 
@@ -6465,59 +7189,58 @@ def get_personal_produccion(
     persona_id: int,
     anio_desde: int = Query(default=2020),
 ):
-    conn = get_db()
-    try:
-        totales = conn.execute("""
-            SELECT COALESCE(SUM(t.cantidadproducida), 0) AS producidas,
-                   COALESCE(SUM(t.cantidadaprobada),  0) AS aprobadas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) AS rechazadas,
-                   COALESCE(SUM(t.cantidadreparada),  0) AS reparadas,
-                   COALESCE(SUM(t.cantidadentregada - t.cantidaddestock), 0) AS entregadas,
-                   COALESCE(SUM(t.cantidadenviadastock), 0) AS a_stock
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t."códfundición" IS NOT NULL
-        """, (persona_id, f"{anio_desde}-01-01")).fetchone()
+    """Access directo (Fase 1: puro_access media)."""
+    totales_rows = access_directo.ejecutar("""
+        SELECT SUM(t.cantidadproducida) AS producidas,
+               SUM(t.cantidadaprobada)  AS aprobadas,
+               SUM(t.cantidadrechazada) AS rechazadas,
+               SUM(t.cantidadreparada)  AS reparadas,
+               SUM(t.cantidadentregada - t.cantidaddestock) AS entregadas,
+               SUM(t.cantidadenviadastock) AS a_stock
+        FROM (Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t.códfundición IS NOT NULL
+    """, [persona_id, f"{anio_desde}-01-01"])
 
-        meses = conn.execute("""
-            SELECT substr(fpf.fecha, 1, 7)             AS mes,
-                   COALESCE(SUM(t.cantidadproducida),0) AS producidas,
-                   COALESCE(SUM(t.cantidadaprobada), 0) AS aprobadas,
-                   COALESCE(SUM(t.cantidadrechazada),0) AS rechazadas,
-                   COALESCE(SUM(t.cantidadreparada), 0) AS reparadas,
-                   COALESCE(SUM(t.cantidadentregada - t.cantidaddestock),0) AS entregadas,
-                   COALESCE(SUM(t.cantidadenviadastock),0) AS a_stock
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t."códfundición" IS NOT NULL
-            GROUP BY mes ORDER BY mes
-        """, (persona_id, f"{anio_desde}-01-01")).fetchall()
+    meses = access_directo.ejecutar("""
+        SELECT Format(fpf.fecha, 'yyyy-mm') AS mes,
+               SUM(t.cantidadproducida) AS producidas,
+               SUM(t.cantidadaprobada) AS aprobadas,
+               SUM(t.cantidadrechazada) AS rechazadas,
+               SUM(t.cantidadreparada) AS reparadas,
+               SUM(t.cantidadentregada - t.cantidaddestock) AS entregadas,
+               SUM(t.cantidadenviadastock) AS a_stock
+        FROM (Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t.códfundición IS NOT NULL
+        GROUP BY Format(fpf.fecha, 'yyyy-mm') ORDER BY Format(fpf.fecha, 'yyyy-mm')
+    """, [persona_id, f"{anio_desde}-01-01"])
 
-        piezas = conn.execute("""
-            SELECT np.nombrepieza                       AS pieza,
-                   COALESCE(SUM(t.cantidadproducida),0) AS producidas,
-                   COALESCE(SUM(t.cantidadaprobada), 0) AS aprobadas,
-                   COALESCE(SUM(t.cantidadrechazada),0) AS rechazadas
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            LEFT JOIN PesosDePiezas pp   ON pp."códpieza" = t.idpesopieza
-            LEFT JOIN NombreDePiezas np  ON np.id = pp."nombredepiezasid_"
-            WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t."códfundición" IS NOT NULL
-            GROUP BY np.id ORDER BY producidas DESC LIMIT 15
-        """, (persona_id, f"{anio_desde}-01-01")).fetchall()
+    piezas = access_directo.ejecutar("""
+        SELECT np.nombrepieza AS pieza,
+               SUM(t.cantidadproducida) AS producidas,
+               SUM(t.cantidadaprobada) AS aprobadas,
+               SUM(t.cantidadrechazada) AS rechazadas
+        FROM ((Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza)
+            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t.códfundición IS NOT NULL
+        GROUP BY np.id, np.nombrepieza ORDER BY SUM(t.cantidadproducida) DESC
+    """, [persona_id, f"{anio_desde}-01-01"])
+    piezas = piezas[:15]
 
-        t = dict(totales)
-        prod = t["producidas"] or 0
-        apro = t["aprobadas"] or 0
-        t["pct_aprobacion"] = round(apro / prod * 100, 1) if prod else 0
-        return {
-            "totales": t,
-            "meses":   [dict(r) for r in meses],
-            "piezas":  [dict(r) for r in piezas],
-            "tiene_produccion": prod > 0,
-        }
-    finally:
-        conn.close()
+    t = totales_rows[0] if totales_rows else {}
+    prod = t.get("producidas") or 0
+    apro = t.get("aprobadas") or 0
+    t = {k: (v or 0) for k, v in t.items()}
+    t["pct_aprobacion"] = round(apro / prod * 100, 1) if prod else 0
+    return {
+        "totales": t,
+        "meses":   [{k: (v or 0 if k != "mes" else v) for k, v in r.items()} for r in meses],
+        "piezas":  piezas,
+        "tiene_produccion": prod > 0,
+    }
 
 
 @app.get("/api/personal/{persona_id}/reparaciones")
@@ -6525,60 +7248,51 @@ def get_personal_reparaciones(
     persona_id: int,
     anio_desde: int = Query(default=2020),
 ):
-    conn = get_db()
-    try:
-        totales = conn.execute("""
-            SELECT COALESCE(SUM(t.cantidadreparada), 0) AS total_reparadas,
-                   COUNT(*)                             AS n_ots
-            FROM "SoluciónReparacionInterna" sri
-            JOIN Trabajos t ON t.iditemtrabajo = sri.iditemtrabajo
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
-        """, (persona_id, f"{anio_desde}-01-01")).fetchone()
+    """Access directo (Fase 1: puro_access media)."""
+    base_from = """
+        FROM ([SoluciónReparacionInterna] sri
+            INNER JOIN Trabajos t ON t.iditemtrabajo = sri.iditemtrabajo)
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000")
+    """
+    totales_rows = access_directo.ejecutar(f"""
+        SELECT SUM(t.cantidadreparada) AS total_reparadas, COUNT(*) AS n_ots
+        {base_from}
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
+    """, [persona_id, f"{anio_desde}-01-01"])
 
-        meses = conn.execute("""
-            SELECT substr(fpf.fecha, 1, 7)             AS mes,
-                   COALESCE(SUM(t.cantidadreparada), 0) AS reparadas
-            FROM "SoluciónReparacionInterna" sri
-            JOIN Trabajos t ON t.iditemtrabajo = sri.iditemtrabajo
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
-            GROUP BY mes ORDER BY mes
-        """, (persona_id, f"{anio_desde}-01-01")).fetchall()
+    meses = access_directo.ejecutar(f"""
+        SELECT Format(fpf.fecha, 'yyyy-mm') AS mes, SUM(t.cantidadreparada) AS reparadas
+        {base_from}
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
+        GROUP BY Format(fpf.fecha, 'yyyy-mm') ORDER BY Format(fpf.fecha, 'yyyy-mm')
+    """, [persona_id, f"{anio_desde}-01-01"])
 
-        motivos = conn.execute("""
-            SELECT sri.descripciónrepar                AS motivo,
-                   COUNT(*)                            AS n_ots,
-                   COALESCE(SUM(t.cantidadreparada),0) AS total
-            FROM "SoluciónReparacionInterna" sri
-            JOIN Trabajos t ON t.iditemtrabajo = sri.iditemtrabajo
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
-            GROUP BY sri.descripciónrepar ORDER BY total DESC LIMIT 15
-        """, (persona_id, f"{anio_desde}-01-01")).fetchall()
+    motivos = access_directo.ejecutar(f"""
+        SELECT sri.descripciónrepar AS motivo, COUNT(*) AS n_ots, SUM(t.cantidadreparada) AS total
+        {base_from}
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
+        GROUP BY sri.descripciónrepar ORDER BY SUM(t.cantidadreparada) DESC
+    """, [persona_id, f"{anio_desde}-01-01"])[:15]
 
-        piezas = conn.execute("""
-            SELECT np.nombrepieza                       AS pieza,
-                   COALESCE(SUM(t.cantidadreparada), 0) AS reparadas
-            FROM "SoluciónReparacionInterna" sri
-            JOIN Trabajos t ON t.iditemtrabajo = sri.iditemtrabajo
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            LEFT JOIN PesosDePiezas pp  ON pp."códpieza" = t.idpesopieza
-            LEFT JOIN NombreDePiezas np ON np.id = pp."nombredepiezasid_"
-            WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
-            GROUP BY np.id ORDER BY reparadas DESC LIMIT 15
-        """, (persona_id, f"{anio_desde}-01-01")).fetchall()
+    piezas = access_directo.ejecutar("""
+        SELECT np.nombrepieza AS pieza, SUM(t.cantidadreparada) AS reparadas
+        FROM (((([SoluciónReparacionInterna] sri
+            INNER JOIN Trabajos t ON t.iditemtrabajo = sri.iditemtrabajo)
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza)
+            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_)
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ?
+        GROUP BY np.id, np.nombrepieza ORDER BY SUM(t.cantidadreparada) DESC
+    """, [persona_id, f"{anio_desde}-01-01"])[:15]
 
-        t = dict(totales)
-        return {
-            "total_reparadas": t["total_reparadas"] or 0,
-            "n_ots":           t["n_ots"] or 0,
-            "meses":           [dict(r) for r in meses],
-            "motivos":         [dict(r) for r in motivos],
-            "piezas":          [dict(r) for r in piezas],
-        }
-    finally:
-        conn.close()
+    t = totales_rows[0] if totales_rows else {}
+    return {
+        "total_reparadas": t.get("total_reparadas") or 0,
+        "n_ots":           t.get("n_ots") or 0,
+        "meses":           [{**r, "reparadas": r.get("reparadas") or 0} for r in meses],
+        "motivos":         [{**r, "total": r.get("total") or 0} for r in motivos],
+        "piezas":          [{**r, "reparadas": r.get("reparadas") or 0} for r in piezas],
+    }
 
 
 @app.get("/api/personal/{persona_id}/rechazos")
@@ -6586,113 +7300,106 @@ def get_personal_rechazos(
     persona_id: int,
     anio_desde: int = Query(default=2020),
 ):
-    conn = get_db()
-    try:
-        # Totales globales del período
-        totales = conn.execute("""
-            SELECT COALESCE(SUM(t.cantidadproducida), 0) AS producidas,
-                   COALESCE(SUM(t.cantidadrechazada), 0) AS rechazadas,
-                   COALESCE(SUM(t.cantidadreparada),  0) AS reparadas,
-                   COALESCE(SUM(t.cantidadaprobada),  0) AS aprobadas
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            WHERE t.códigoresponsable1 = ?
-              AND fpf.fecha >= ?
-              AND t."códfundición" IS NOT NULL
-        """, (persona_id, f"{anio_desde}-01-01")).fetchone()
+    """Access directo (Fase 1: puro_access media)."""
+    totales_rows = access_directo.ejecutar("""
+        SELECT SUM(t.cantidadproducida) AS producidas,
+               SUM(t.cantidadrechazada) AS rechazadas,
+               SUM(t.cantidadreparada)  AS reparadas,
+               SUM(t.cantidadaprobada)  AS aprobadas
+        FROM (Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t.códfundición IS NOT NULL
+    """, [persona_id, f"{anio_desde}-01-01"])
 
-        # Tendencia mensual
-        meses = conn.execute("""
-            SELECT substr(fpf.fecha, 1, 7)             AS mes,
-                   COALESCE(SUM(t.cantidadproducida),0) AS producidas,
-                   COALESCE(SUM(t.cantidadrechazada),0) AS rechazadas,
-                   COALESCE(SUM(t.cantidadreparada), 0) AS reparadas
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            WHERE t.códigoresponsable1 = ?
-              AND fpf.fecha >= ?
-              AND t."códfundición" IS NOT NULL
-            GROUP BY mes ORDER BY mes
-        """, (persona_id, f"{anio_desde}-01-01")).fetchall()
+    meses = access_directo.ejecutar("""
+        SELECT Format(fpf.fecha, 'yyyy-mm') AS mes,
+               SUM(t.cantidadproducida) AS producidas,
+               SUM(t.cantidadrechazada) AS rechazadas,
+               SUM(t.cantidadreparada) AS reparadas
+        FROM (Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t.códfundición IS NOT NULL
+        GROUP BY Format(fpf.fecha, 'yyyy-mm') ORDER BY Format(fpf.fecha, 'yyyy-mm')
+    """, [persona_id, f"{anio_desde}-01-01"])
 
-        # Top piezas rechazadas
-        piezas = conn.execute("""
-            SELECT np.nombrepieza                       AS pieza,
-                   COALESCE(SUM(t.cantidadrechazada),0) AS rechazadas,
-                   COALESCE(SUM(t.cantidadproducida),0) AS producidas
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            LEFT JOIN PesosDePiezas pp   ON pp."códpieza" = t.idpesopieza
-            LEFT JOIN NombreDePiezas np  ON np.id = pp."nombredepiezasid_"
-            WHERE t.códigoresponsable1 = ?
-              AND fpf.fecha >= ?
-              AND t."códfundición" IS NOT NULL
-              AND t.cantidadrechazada > 0
-            GROUP BY np.id ORDER BY rechazadas DESC LIMIT 10
-        """, (persona_id, f"{anio_desde}-01-01")).fetchall()
+    piezas = access_directo.ejecutar("""
+        SELECT np.nombrepieza AS pieza,
+               SUM(t.cantidadrechazada) AS rechazadas,
+               SUM(t.cantidadproducida) AS producidas
+        FROM ((Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza)
+            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_
+        WHERE t.códigoresponsable1 = ? AND fpf.fecha >= ? AND t.códfundición IS NOT NULL
+          AND t.cantidadrechazada > 0
+        GROUP BY np.id, np.nombrepieza ORDER BY SUM(t.cantidadrechazada) DESC
+    """, [persona_id, f"{anio_desde}-01-01"])[:10]
 
-        t = dict(totales)
-        prod = t["producidas"] or 0
-        rech = t["rechazadas"] or 0
-        t["pct_rechazo"] = round(rech / prod * 100, 2) if prod else 0
+    t = totales_rows[0] if totales_rows else {}
+    prod = t.get("producidas") or 0
+    rech = t.get("rechazadas") or 0
+    t = {k: (v or 0) for k, v in t.items()}
+    t["pct_rechazo"] = round(rech / prod * 100, 2) if prod else 0
 
-        meses_data = []
-        for r in meses:
-            p2 = r["producidas"] or 0
-            r2 = r["rechazadas"] or 0
-            meses_data.append({
-                "mes":        r["mes"],
-                "producidas": p2,
-                "rechazadas": r2,
-                "reparadas":  r["reparadas"] or 0,
-                "pct_rechazo": round(r2 / p2 * 100, 2) if p2 else 0,
-            })
+    meses_data = []
+    for r in meses:
+        p2 = r.get("producidas") or 0
+        r2 = r.get("rechazadas") or 0
+        meses_data.append({
+            "mes":        r["mes"],
+            "producidas": p2,
+            "rechazadas": r2,
+            "reparadas":  r.get("reparadas") or 0,
+            "pct_rechazo": round(r2 / p2 * 100, 2) if p2 else 0,
+        })
 
-        return {
-            "totales": t,
-            "meses":   meses_data,
-            "piezas":  [dict(r) for r in piezas],
-            "es_moldeador": rech > 0,
-        }
-    finally:
-        conn.close()
+    return {
+        "totales": t,
+        "meses":   meses_data,
+        "piezas":  piezas,
+        "es_moldeador": rech > 0,
+    }
 
 
 @app.get("/api/personal/{persona_id}/ots")
 def get_personal_ots(persona_id: int):
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT t.iditemtrabajo                      AS id,
-                   t.estadotrabajo                      AS estado,
-                   np.nombrepieza                       AS pieza,
-                   c.nombrecliente                      AS cliente,
-                   t.cantidad                           AS cantidad,
-                   COALESCE(t.cantidadproducida, 0)     AS producidas,
-                   COALESCE(t.cantidadaprobada,  0)     AS aprobadas,
-                   COALESCE(t.cantidadrechazada, 0)     AS rechazadas,
-                   COALESCE(t.cantidadentregada - t.cantidaddestock, 0) AS entregadas,
-                   COALESCE(t.cantidadpendiente, 0)     AS pendiente,
-                   substr(t.fechacargaot,   1, 10)      AS fecha_carga,
-                   substr(t.fechaprevista,  1, 10)      AS fecha_prevista,
-                   t.obsot                              AS obs,
-                   (SELECT fdm.enlacefotomodelo
-                    FROM PiezasPorModelo ppm2
-                    JOIN FotosDeModelos fdm
-                      ON fdm."códigomodelo" = ppm2."códmodelo"
-                     AND fdm.habilitada = 'True'
-                    WHERE ppm2."códpieza" = np.id
-                    LIMIT 1)                            AS foto
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-            JOIN NombreDePiezas np     ON np.id = idp.idpieza
-            LEFT JOIN Clientes c       ON c."códigocliente" = np."códcliente"
-            WHERE t."códigoresponsable1" = ?
-            ORDER BY t.fechacargaot DESC
-        """, (persona_id,)).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access media) -- COALESCE de columna+0 se
+    resuelve en Python; el subquery correlado de la foto pierde el AND
+    compuesto en el ON (se mueve a WHERE) y 'True' sin comillas (booleano
+    nativo de Access, ver gotcha en memoria)."""
+    rows = access_directo.ejecutar("""
+        SELECT t.iditemtrabajo AS id,
+               t.estadotrabajo AS estado,
+               np.nombrepieza AS pieza,
+               c.nombrecliente AS cliente,
+               t.cantidad AS cantidad,
+               t.cantidadproducida AS producidas,
+               t.cantidadaprobada AS aprobadas,
+               t.cantidadrechazada AS rechazadas,
+               t.cantidadentregada - t.cantidaddestock AS entregadas,
+               t.cantidadpendiente AS pendiente,
+               Format(t.fechacargaot, 'yyyy-mm-dd') AS fecha_carga,
+               Format(t.fechaprevista, 'yyyy-mm-dd') AS fecha_prevista,
+               t.obsot AS obs,
+               (SELECT TOP 1 fdm.enlacefotomodelo
+                FROM PiezasPorModelo ppm2
+                INNER JOIN FotosDeModelos fdm ON fdm.códigomodelo = ppm2.códmodelo
+                WHERE ppm2.códpieza = np.id AND fdm.habilitada = True) AS foto
+        FROM ((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+            INNER JOIN NombreDePiezas np ON np.id = idp.idpieza)
+            LEFT JOIN Clientes c ON c.códigocliente = np.códcliente
+        WHERE t.códigoresponsable1 = ?
+        ORDER BY t.fechacargaot DESC
+    """, [persona_id])
+    campos_cero = ("producidas", "aprobadas", "rechazadas", "entregadas", "pendiente")
+    for r in rows:
+        for c in campos_cero:
+            r[c] = r.get(c) or 0
+        for c in ("fecha_carga", "fecha_prevista"):
+            if r.get(c) == "":
+                r[c] = None  # Format(NULL,...) en Jet da '', no NULL
+    return rows
 
 
 @app.get("/api/personal/{persona_id}/rechazos_mes")
@@ -6700,90 +7407,99 @@ def get_personal_rechazos_mes(
     persona_id: int,
     mes: str = Query(...),          # YYYY-MM
 ):
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT substr(fpf.fecha, 1, 10)        AS fecha_colada,
-                   np.nombrepieza                  AS pieza,
-                   t."códmaterial"                 AS material,
-                   t.cantidadproducida             AS producidas,
-                   t.cantidadaprobada              AS aprobadas,
-                   t.cantidadrechazada             AS rechazadas,
-                   t.cantidadreparada              AS reparadas,
-                   t.cantidadentregada - t.cantidaddestock AS entregadas,
-                   t.cantidadenviadastock                 AS a_stock,
-                   sri.descripción                 AS motivo
-            FROM Trabajos t
-            JOIN (SELECT códfundición, MIN(fecha) as fecha FROM "FundiciónPorFecha" GROUP BY códfundición) fpf ON fpf."códfundición" = t."códfundición"
-            LEFT JOIN PesosDePiezas pp   ON pp."códpieza" = t.idpesopieza
-            LEFT JOIN NombreDePiezas np  ON np.id = pp."nombredepiezasid_"
-            LEFT JOIN "SoluciónRechazoInterno" sri ON sri.iditemtrabajo = t.iditemtrabajo
-            WHERE t."códigoresponsable1" = ?
-              AND substr(fpf.fecha, 1, 7) = ?
-              AND t."códfundición" IS NOT NULL
-            ORDER BY fpf.fecha, t.iditemtrabajo
-        """, (persona_id, mes)).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access media)."""
+    return access_directo.ejecutar("""
+        SELECT Format(fpf.fecha, 'yyyy-mm-dd') AS fecha_colada,
+               np.nombrepieza AS pieza,
+               t.códmaterial AS material,
+               t.cantidadproducida AS producidas,
+               t.cantidadaprobada AS aprobadas,
+               t.cantidadrechazada AS rechazadas,
+               t.cantidadreparada AS reparadas,
+               t.cantidadentregada - t.cantidaddestock AS entregadas,
+               t.cantidadenviadastock AS a_stock,
+               sri.descripción AS motivo
+        FROM (((Trabajos t
+            INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(t.códfundición, "000000"))
+            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza)
+            LEFT JOIN NombreDePiezas np ON np.id = pp.nombredepiezasid_)
+            LEFT JOIN [SoluciónRechazoInterno] sri ON sri.iditemtrabajo = t.iditemtrabajo
+        WHERE t.códigoresponsable1 = ?
+          AND Format(fpf.fecha, 'yyyy-mm') = ?
+          AND t.códfundición IS NOT NULL
+        ORDER BY fpf.fecha, t.iditemtrabajo
+    """, [persona_id, mes])
 
 
 @app.get("/api/documentos/stats")
 def get_documentos_stats(anio_desde: int = Query(default=2018)):
-    conn = get_db()
-    try:
-        totales = conn.execute("""
-            SELECT td.inictipodoc as tipo, td.nomtipodoc as nombre,
-                   COUNT(*) as total,
-                   SUM(CASE WHEN d.fechacierre IS NULL THEN 1 ELSE 0 END) as abiertos
-            FROM Documentos d
-            JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc
-            GROUP BY d.idtipodoc ORDER BY total DESC
-        """).fetchall()
+    """Access directo (Fase 1: puro_access media)."""
+    totales = access_directo.ejecutar("""
+        SELECT td.inictipodoc as tipo, td.nomtipodoc as nombre,
+               COUNT(*) as total,
+               SUM(IIF(d.fechacierre IS NULL, 1, 0)) as abiertos
+        FROM Documentos d INNER JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc
+        GROUP BY d.idtipodoc, td.inictipodoc, td.nomtipodoc ORDER BY COUNT(*) DESC
+    """)
 
-        por_anio = conn.execute("""
-            SELECT strftime('%Y', d.fechaemisión) as anio,
-                   td.inictipodoc as tipo,
-                   COUNT(*) as n
-            FROM Documentos d
-            JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc
-            WHERE strftime('%Y', d.fechaemisión) >= ?
-            GROUP BY anio, d.idtipodoc ORDER BY anio, td.inictipodoc
-        """, (str(anio_desde),)).fetchall()
+    por_anio = access_directo.ejecutar("""
+        SELECT Year(d.fechaemisión) as anio, td.inictipodoc as tipo, COUNT(*) as n
+        FROM Documentos d INNER JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc
+        WHERE Year(d.fechaemisión) >= ?
+        GROUP BY Year(d.fechaemisión), d.idtipodoc, td.inictipodoc ORDER BY Year(d.fechaemisión), td.inictipodoc
+    """, [anio_desde])
 
-        return {
-            "totales": [dict(r) for r in totales],
-            "por_anio": [dict(r) for r in por_anio],
-        }
-    finally:
-        conn.close()
+    # Top causas/problemas/soluciones (antes vivían en el ahora borrado
+    # /api/analytics/reclamos_irc) -- agregado simple, sin filtro de
+    # idtipodoc, mismo motivo que get_documento_detail.
+    def _top(tabla_link, tabla_cat, col_cant, col_ref, col_nombre, col_id):
+        rows = access_directo.ejecutar(f"""
+            SELECT cat.{col_nombre} as nombre, COUNT(*) as ocurrencias,
+                   SUM(lnk.{col_cant}) as cantidad
+            FROM {tabla_link} lnk INNER JOIN {tabla_cat} cat ON cat.{col_id} = lnk.{col_ref}
+            GROUP BY cat.{col_nombre} ORDER BY COUNT(*) DESC
+        """)
+        return rows[:10]
+
+    top_causas = _top("CausasPorReclamo", "Causas", "cantidadcausa", "refcausa", "nombrecausa", "idcausa")
+    top_problemas = _top("ProblemasPorReclamo", "Problemas", "cantidadproblema", "refproblema", "nombreproblema", "idproblema")
+    top_soluciones = _top("SolucionesPorReclamo", "Soluciones", "cantidadsolución", "refsolución", "nombresolución", "idsolución")
+
+    return {
+        "totales": totales,
+        "por_anio": por_anio,
+        "top_causas": top_causas,
+        "top_problemas": top_problemas,
+        "top_soluciones": top_soluciones,
+    }
 
 
 @app.get("/api/documentos/abiertos")
 def get_documentos_abiertos(tipo: Optional[str] = Query(None)):
-    conn = get_db()
-    try:
-        extra = ""
-        params: list = []
-        if tipo:
-            extra = "AND td.inictipodoc = ?"
-            params.append(tipo.upper())
-        rows = conn.execute(f"""
-            SELECT d.iddoc, d.nrodoc, substr(d.fechaemisión, 1, 10) as fecha,
-                   td.inictipodoc as tipo,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente,
-                   d.códigocliente,
-                   d.descripción,
-                   CAST(julianday('now') - julianday(d.fechaemisión) AS INTEGER) as dias_abierto
-            FROM Documentos d
-            JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc
+    """Access directo (Fase 1: puro_access media) -- julianday(a)-julianday(b)
+    se traduce a DateDiff('d', b, a)."""
+    extra = ""
+    params: list = []
+    if tipo:
+        extra = "AND td.inictipodoc = ?"
+        params.append(tipo.upper())
+    rows = access_directo.ejecutar(f"""
+        SELECT d.iddoc, d.nrodoc, Format(d.fechaemisión, 'yyyy-mm-dd') as fecha,
+               td.inictipodoc as tipo,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente,
+               d.códigocliente,
+               d.descripción,
+               DateDiff('d', d.fechaemisión, Now()) as dias_abierto
+        FROM (Documentos d
+            INNER JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc)
             LEFT JOIN Clientes c ON c.códigocliente = d.códigocliente
-            WHERE d.fechacierre IS NULL {extra}
-            ORDER BY d.fechaemisión
-        """, params).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+        WHERE d.fechacierre IS NULL {extra}
+        ORDER BY d.fechaemisión
+    """, params)
+    for r in rows:
+        if r.get("fecha") == "":
+            r["fecha"] = None  # Format(NULL,...) en Jet da '', no NULL
+    return rows
 
 
 @app.get("/api/documentos/por_cliente")
@@ -6791,97 +7507,126 @@ def get_documentos_por_cliente(
     tipo: str = Query(default="IRC"),
     anio_desde: int = Query(default=2020),
 ):
-    conn = get_db()
-    try:
-        rows = conn.execute("""
-            SELECT strftime('%Y', d.fechaemisión) as anio,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente,
-                   d.códigocliente,
-                   COUNT(*) as n_docs,
-                   SUM(CASE WHEN d.fechacierre IS NULL THEN 1 ELSE 0 END) as abiertos
-            FROM Documentos d
-            JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc
+    """Access directo (Fase 1: puro_access media)."""
+    rows = access_directo.ejecutar("""
+        SELECT Year(d.fechaemisión) as anio,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente,
+               d.códigocliente,
+               COUNT(*) as n_docs,
+               SUM(IIF(d.fechacierre IS NULL, 1, 0)) as abiertos
+        FROM (Documentos d
+            INNER JOIN TiposDocumento td ON td.idtipodoc = d.idtipodoc)
             LEFT JOIN Clientes c ON c.códigocliente = d.códigocliente
-            WHERE td.inictipodoc = ? AND strftime('%Y', d.fechaemisión) >= ?
-            GROUP BY anio, d.códigocliente
-            ORDER BY anio DESC, n_docs DESC
-        """, (tipo.upper(), str(anio_desde))).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+        WHERE td.inictipodoc = ? AND Year(d.fechaemisión) >= ?
+        GROUP BY Year(d.fechaemisión), d.códigocliente, c.nombrefantasía, c.nombrecliente
+        ORDER BY Year(d.fechaemisión) DESC, COUNT(*) DESC
+    """, [tipo.upper(), anio_desde])
+    return rows
 
 
 @app.get("/api/documentos/{doc_id}")
 def get_documento_detail(doc_id: int):
-    conn = get_db()
-    try:
-        d = conn.execute("""
-            SELECT d.iddoc, d.nrodoc, d.fechaemisión, d.creación,
-                   td.inictipodoc as tipo_abrev, td.nomtipodoc as tipo_label,
-                   d.códigocliente,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
-                   d.descripción, d.causas, d.acctomadas, d.observaciones,
-                   d.fechacierre, d.fprevcierre, d.ok,
-                   d.fechaverif, d.fprevverif, d.accioneseficaces,
-                   d.devolución, d.mejora, d.refirc, d.piezas
-            FROM Documentos d
-            LEFT JOIN Clientes c ON d.códigocliente = c.códigocliente
+    """items_reclamo usa el puente REAL (DocumentoReclamo.refdocumentocalidad
+    -> Documentos.iddoc, verificado 457/457) -- Documentos.refirc está roto
+    contra los datos actuales (0 coincidencias) y ya no se usa para nada.
+    causas/problemas/soluciones vienen de los mismos 3 joins que antes vivían
+    en el (ahora borrado) /api/analytics/reclamos_irc, acá filtrados por un
+    solo documento y sin filtro de idtipodoc -- no es exclusivo de IRC, RAC
+    también tiene filas reales en esas tres tablas.
+    Access directo (Fase 1: puro_access media)."""
+    d_rows = access_directo.ejecutar("""
+        SELECT d.iddoc, d.nrodoc, d.fechaemisión, d.creación,
+               td.inictipodoc as tipo_abrev, td.nomtipodoc as tipo_label,
+               d.códigocliente,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
+               d.descripción, d.causas, d.acctomadas, d.observaciones,
+               d.fechacierre, d.fprevcierre, d.ok,
+               d.fechaverif, d.fprevverif, d.accioneseficaces,
+               d.devolución, d.mejora, d.piezas
+        FROM (Documentos d
+            LEFT JOIN Clientes c ON d.códigocliente = c.códigocliente)
             LEFT JOIN TiposDocumento td ON d.idtipodoc = td.idtipodoc
-            WHERE d.iddoc = ?
-        """, (doc_id,)).fetchone()
-        if not d:
-            raise HTTPException(404, f"Documento {doc_id} no encontrado")
+        WHERE d.iddoc = ?
+    """, [doc_id])
+    if not d_rows:
+        raise HTTPException(404, f"Documento {doc_id} no encontrado")
 
-        dd = dict(d)
-        items_reclamo = []
-        if dd.get("refirc"):
-            items_reclamo = conn.execute("""
-                SELECT ir.iditemreclamo, ir.cantidadreclamo, ir.cerrado, ir.verificado,
-                       np.id as pieza_id, np.nombrepieza,
-                       np.códigopiezapuestoporcliente as codigo_pieza
-                FROM ItemReclamo ir
-                LEFT JOIN NombreDePiezas np ON ir.refpieza = np.id
-                WHERE ir.refdocreclamo = ?
-                ORDER BY np.nombrepieza
-            """, (dd["refirc"],)).fetchall()
+    items_reclamo = access_directo.ejecutar("""
+        SELECT ir.iditemreclamo, ir.cantidadreclamo, ir.cerrado, ir.verificado,
+               np.id as pieza_id, np.nombrepieza,
+               np.códigopiezapuestoporcliente as codigo_pieza
+        FROM (DocumentoReclamo dr
+            INNER JOIN ItemReclamo ir ON ir.refdocreclamo = dr.iddocreclamo)
+            LEFT JOIN NombreDePiezas np ON ir.refpieza = np.id
+        WHERE dr.refdocumentocalidad = ?
+        ORDER BY np.nombrepieza
+    """, [doc_id])
 
-        return {"documento": dd, "items_reclamo": [dict(r) for r in items_reclamo]}
-    finally:
-        conn.close()
+    causas = access_directo.ejecutar("""
+        SELECT ca.nombrecausa as nombre, cpr.cantidadcausa as cantidad, cpr.obscausa as obs,
+               np.nombrepieza as pieza
+        FROM (CausasPorReclamo cpr
+            INNER JOIN Causas ca ON ca.idcausa = cpr.refcausa)
+            LEFT JOIN NombreDePiezas np ON np.id = cpr.refpieza
+        WHERE cpr.refdocumento = ?
+    """, [doc_id])
+
+    problemas = access_directo.ejecutar("""
+        SELECT pr.nombreproblema as nombre, ppr.cantidadproblema as cantidad, ppr.obsproblema as obs,
+               np.nombrepieza as pieza
+        FROM (ProblemasPorReclamo ppr
+            INNER JOIN Problemas pr ON pr.idproblema = ppr.refproblema)
+            LEFT JOIN NombreDePiezas np ON np.id = ppr.refpieza
+        WHERE ppr.refdocumento = ?
+    """, [doc_id])
+
+    soluciones = access_directo.ejecutar("""
+        SELECT so.nombresolución as nombre, spr.cantidadsolución as cantidad, spr.obssolución as obs,
+               np.nombrepieza as pieza
+        FROM (SolucionesPorReclamo spr
+            INNER JOIN Soluciones so ON so.idsolución = spr.refsolución)
+            LEFT JOIN NombreDePiezas np ON np.id = spr.refpieza
+        WHERE spr.refdocumento = ?
+    """, [doc_id])
+
+    return {
+        "documento": d_rows[0],
+        "items_reclamo": items_reclamo,
+        "causas": causas,
+        "problemas": problemas,
+        "soluciones": soluciones,
+    }
 
 
 # ── Trabajos ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/trabajos/meta")
 def get_trabajos_meta():
-    """Años y estados disponibles para los filtros de la pestaña Trabajos."""
-    conn = get_db()
-    try:
-        años = [
-            r["año"] for r in conn.execute("""
-                SELECT DISTINCT strftime('%Y', p.fechapedido) as año
-                FROM Trabajos t
-                JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-                JOIN Pedidos p ON idp.idpedido = p.idpedido
-                WHERE p.fechapedido IS NOT NULL ORDER BY año DESC
-            """).fetchall()
-            if r["año"]
-        ]
+    """Años y estados disponibles para los filtros de la pestaña Trabajos.
+    Access directo (Fase 1: puro_access media)."""
+    años = [
+        r["año"] for r in access_directo.ejecutar("""
+            SELECT DISTINCT Year(p.fechapedido) as año
+            FROM (Trabajos t
+                INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+                INNER JOIN Pedidos p ON idp.idpedido = p.idpedido
+            WHERE p.fechapedido IS NOT NULL ORDER BY Year(p.fechapedido) DESC
+        """)
+        if r["año"]
+    ]
 
-        est_desc = _est_map(conn)
-        estados_usados = conn.execute("""
-            SELECT estadotrabajo as codigo, COUNT(*) as n
-            FROM Trabajos WHERE estadotrabajo IS NOT NULL
-            GROUP BY estadotrabajo ORDER BY n DESC
-        """).fetchall()
-        estados = [
-            {"codigo": r["codigo"], "label": est_desc.get(r["codigo"], r["codigo"]), "count": r["n"]}
-            for r in estados_usados
-        ]
+    est_desc = _est_map(None)
+    estados_usados = access_directo.ejecutar("""
+        SELECT estadotrabajo as codigo, COUNT(*) as n
+        FROM Trabajos WHERE estadotrabajo IS NOT NULL
+        GROUP BY estadotrabajo ORDER BY COUNT(*) DESC
+    """)
+    estados = [
+        {"codigo": r["codigo"], "label": est_desc.get(r["codigo"], r["codigo"]), "count": r["n"]}
+        for r in estados_usados
+    ]
 
-        return {"años": años, "estados": estados}
-    finally:
-        conn.close()
+    return {"años": años, "estados": estados}
 
 
 @app.get("/api/trabajos")
@@ -6896,166 +7641,220 @@ def get_trabajos(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    conn = get_db()
-    try:
-        est_desc = _est_map(conn)
+    """Access directo (Fase 1: puro_access media) -- paginación en dos
+    pasadas (ver _paginar_access), mismo patrón que /api/pedidos. Lo propio
+    de GNC_API (_trabajo_operario_asignado/_trabajo_responsable_noyos/
+    _v_responsables, y la herencia por cadena de origen) se resuelve aparte
+    en SQLite/batch, acotado a los ids de esta página -- nunca entra en el
+    mismo JOIN que Access, y nunca una llamada al sidecar por fila (ver
+    _moldeo_asignacion_heredada_batch_access, más abajo)."""
+    est_desc = _est_map(None)
 
-        where_parts: list[str] = []
-        params: list = []
+    where_parts: list[str] = []
+    params: list = []
 
-        if ot_id:
-            where_parts.append("t.iditemtrabajo = ?")
-            params.append(ot_id)
-        if origen:
-            where_parts.append("t.origen = ?")
-            params.append(origen)
-        if año:
-            where_parts.append("strftime('%Y', p.fechapedido) = ?")
-            params.append(str(año))
-        if meses:
-            where_parts.append("date(p.fechapedido) >= date('now', ? || ' months')")
-            params.append(f"-{meses}")
-        if cliente:
-            where_parts.append("p.códigocliente = ?")
-            params.append(cliente)
-        if estado:
-            where_parts.append("t.estadotrabajo = ?")
-            params.append(estado)
-        for term in search:
-            s = f"%{term.strip()}%"
-            where_parts.append(
-                "(COALESCE(c.nombrefantasía, c.nombrecliente) LIKE ?"
-                " OR np.nombrepieza LIKE ?"
-                " OR CAST(t.obsot AS TEXT) LIKE ?"
-                " OR p.códigocliente LIKE ?"
-                " OR np.códigopiezapuestoporcliente LIKE ?"
-                " OR printf('%06d', t.iditemtrabajo) LIKE ?"
-                " OR t.cuño LIKE ?)"
-            )
-            params.extend([s, s, s, s, s, s, s])
+    if ot_id:
+        where_parts.append("t.iditemtrabajo = ?")
+        params.append(ot_id)
+    if origen:
+        where_parts.append("t.origen = ?")
+        params.append(origen)
+    if año:
+        where_parts.append("Year(p.fechapedido) = ?")
+        params.append(año)
+    if meses:
+        where_parts.append("p.fechapedido >= DateAdd('m', ?, Now())")
+        params.append(-meses)
+    if cliente:
+        where_parts.append("p.códigocliente = ?")
+        params.append(cliente)
+    if estado:
+        where_parts.append("t.estadotrabajo = ?")
+        params.append(estado)
+    for term in search:
+        s = f"%{term.strip()}%"
+        where_parts.append(
+            "(IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) LIKE ?"
+            " OR np.nombrepieza LIKE ?"
+            " OR IIF(t.obsot IS NULL, '', CStr(t.obsot)) LIKE ?"
+            " OR p.códigocliente LIKE ?"
+            " OR np.códigopiezapuestoporcliente LIKE ?"
+            " OR Format(t.iditemtrabajo, \"000000\") LIKE ?"
+            " OR t.cuño LIKE ?)"
+        )
+        params.extend([s, s, s, s, s, s, s])
 
-        where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+    where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
 
-        base_from = """
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
-            JOIN Clientes c ON p.códigocliente = c.códigocliente
-            JOIN NombreDePiezas np ON idp.idpieza = np.id
-            LEFT JOIN _trabajo_operario_asignado toa ON toa.trabajo_id = t.iditemtrabajo
-            LEFT JOIN _v_responsables va ON va.codigoresponsable = toa.operario_id
-            LEFT JOIN _trabajo_responsable_noyos trn ON trn.trabajo_id = t.iditemtrabajo
-            LEFT JOIN _v_responsables vn ON vn.codigoresponsable = trn.operario_id
-            LEFT JOIN Responsables r1 ON t.códigoresponsable1 = r1.códigoresponsable
-        """
+    base_from = """
+        FROM ((((Trabajos t
+        INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+        INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
+        INNER JOIN Clientes c ON p.códigocliente = c.códigocliente)
+        INNER JOIN NombreDePiezas np ON idp.idpieza = np.id)
+    """
 
-        summary = conn.execute(
-            f"""SELECT COUNT(*) as total_ots,
-                COALESCE(SUM(t.cantidadproducida), 0) as producidas,
-                COALESCE(SUM(t.cantidadrechazada), 0) as rechazadas,
-                COALESCE(SUM(t.cantidadaprobada), 0) as aprobadas,
-                COALESCE(SUM(t.cantidadentregada), 0) as entregadas
-            {base_from} {where}""",
-            params,
-        ).fetchone()
+    # No se usa _paginar_access (trae TODOS los ids que matchean, aunque sea
+    # solo la columna id) -- Trabajos tiene ~80 mil filas y, sin filtro de
+    # estado (la vista por defecto de la pantalla "Trabajos", ver S.trabajos
+    # en el frontend), eso tardaba ~19s. COUNT(*) es una sola fila sin
+    # importar cuántas matcheen (~0.05s medido); TOP (offset+page_size) solo
+    # trae lo que hace falta para llegar a esta página -- la paginación de
+    # esta pantalla es siempre secuencial (Ant/Sig, nunca "ir a la página N"
+    # a los saltos, ver page-bar en el frontend), así que el costo crece con
+    # cuánto se navegó, no con el tamaño total de la tabla.
+    offset = (page - 1) * page_size
+    agregado_rows = access_directo.ejecutar(
+        f"""SELECT COUNT(*) as n,
+            SUM(t.cantidadproducida) as producidas,
+            SUM(t.cantidadrechazada) as rechazadas,
+            SUM(t.cantidadaprobada) as aprobadas,
+            SUM(t.cantidadentregada) as entregadas
+        {base_from} {where}""",
+        params,
+    )
+    summary = agregado_rows[0] if agregado_rows else {}
+    total = summary.get("n") or 0
 
-        total = summary["total_ots"]
-        offset = (page - 1) * page_size
+    id_rows = access_directo.ejecutar(
+        f"SELECT TOP {offset + page_size} t.iditemtrabajo {base_from} {where} ORDER BY t.iditemtrabajo DESC",
+        params,
+    )
+    page_ids = [r["iditemtrabajo"] for r in id_rows[offset:offset + page_size]]
 
-        rows = conn.execute(
-            f"""SELECT t.iditemtrabajo, t.origen, t.reemplazogenerado,
+    result_rows = []
+    if page_ids:
+        ph = ",".join("?" * len(page_ids))
+        rows = access_directo.ejecutar(f"""
+            SELECT t.iditemtrabajo, t.origen, t.reemplazogenerado,
                 t.fechaprevista, p.fechapedido as fecha,
                 t.códfundición as fundicion, t.iditemproducción as colada_pos, t.cuño as cuno, t.estadotrabajo,
                 p.códigocliente as codigo_cliente,
-                COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
                 np.nombrepieza, np.códigopiezapuestoporcliente as codigo_pieza,
                 t.cantidadproducir, t.cantidadproducida, t.cantidadrechazada,
                 t.cantidadaprobada, t.cantidadentregada, t.obsot,
-                CASE WHEN t.códigoresponsable1 IS NULL THEN va.apellidoynombre END as operario_asignado,
-                CASE WHEN t.códigoresponsable1 IS NULL THEN toa.operario_id END as operario_asignado_id,
-                vn.apellidoynombre as responsable_noyos,
-                trn.operario_id as responsable_noyos_id,
                 r1.apellidoynombreresponsable as responsable_confirmado,
                 t.códigoresponsable1 as responsable_confirmado_id
-            {base_from} {where}
+            {base_from} LEFT JOIN Responsables r1 ON t.códigoresponsable1 = r1.códigoresponsable
+            WHERE t.iditemtrabajo IN ({ph})
             ORDER BY t.iditemtrabajo DESC
-            LIMIT ? OFFSET ?""",
-            params + [page_size, offset],
-        ).fetchall()
+        """, page_ids)
 
-        result_rows = []
-        for r in rows:
-            d = dict(r)
-            d["estado_label"] = est_desc.get(d["estadotrabajo"] or "", d["estadotrabajo"] or "")
-            if not d.get("responsable_confirmado") and not d.get("operario_asignado_id") and d.get("origen"):
-                heredado = _moldeo_asignacion_heredada(conn, d["origen"])
-                if heredado:
-                    d["operario_asignado_id"] = heredado["operario_id"]
-                    d["operario_asignado"] = heredado["operario_nombre"]
-            if not d.get("responsable_noyos_id") and d.get("origen"):
-                heredado_n = _moldeo_asignacion_heredada(conn, d["origen"], tabla="_trabajo_responsable_noyos")
-                if heredado_n:
-                    d["responsable_noyos_id"] = heredado_n["operario_id"]
-                    d["responsable_noyos"] = heredado_n["operario_nombre"]
-            result_rows.append(d)
+        conn = get_db()
+        try:
+            _cargar_responsables_access(conn)
+            toa_map, trn_map = {}, {}
+            for r in conn.execute(
+                f"SELECT toa.trabajo_id, toa.operario_id, v.apellidoynombre AS operario_nombre "
+                f"FROM _trabajo_operario_asignado toa LEFT JOIN temp._v_responsables v ON v.codigoresponsable = toa.operario_id "
+                f"WHERE toa.trabajo_id IN ({ph})", page_ids
+            ).fetchall():
+                toa_map[r["trabajo_id"]] = dict(r)
+            for r in conn.execute(
+                f"SELECT trn.trabajo_id, trn.operario_id, v.apellidoynombre AS operario_nombre "
+                f"FROM _trabajo_responsable_noyos trn LEFT JOIN temp._v_responsables v ON v.codigoresponsable = trn.operario_id "
+                f"WHERE trn.trabajo_id IN ({ph})", page_ids
+            ).fetchall():
+                trn_map[r["trabajo_id"]] = dict(r)
 
-        return {
-            "rows": result_rows,
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-            "pages": max(1, (total + page_size - 1) // page_size),
-            "summary": {
-                "producidas": summary["producidas"],
-                "rechazadas": summary["rechazadas"],
-                "aprobadas": summary["aprobadas"],
-                "entregadas": summary["entregadas"],
-            },
-        }
-    finally:
-        conn.close()
+            result_rows = []
+            for r in rows:
+                d = dict(r)
+                tid = d["iditemtrabajo"]
+                d["estado_label"] = est_desc.get(d["estadotrabajo"] or "", d["estadotrabajo"] or "")
+                directo = toa_map.get(tid)
+                d["operario_asignado"]    = directo["operario_nombre"] if directo else None
+                d["operario_asignado_id"] = directo["operario_id"] if directo else None
+                if d["responsable_confirmado_id"] is not None:
+                    d["operario_asignado"] = None
+                    d["operario_asignado_id"] = None
+                noyos = trn_map.get(tid)
+                d["responsable_noyos"]    = noyos["operario_nombre"] if noyos else None
+                d["responsable_noyos_id"] = noyos["operario_id"] if noyos else None
+                result_rows.append(d)
+
+            # Herencia por cadena de origen, en batch (un salto de la cadena
+            # por vez para TODAS las filas que la necesitan, no una llamada
+            # al sidecar por fila -- ver _moldeo_asignacion_heredada_batch_access).
+            origenes_moldeo = {
+                d["iditemtrabajo"]: d["origen"] for d in result_rows
+                if d.get("origen") and not d.get("responsable_confirmado") and not d.get("operario_asignado_id")
+            }
+            origenes_noyos = {
+                d["iditemtrabajo"]: d["origen"] for d in result_rows
+                if d.get("origen") and not d.get("responsable_noyos_id")
+            }
+            herencia_moldeo = _moldeo_asignacion_heredada_batch_access(conn, origenes_moldeo)
+            herencia_noyos = _moldeo_asignacion_heredada_batch_access(
+                conn, origenes_noyos, tabla="_trabajo_responsable_noyos"
+            )
+            for d in result_rows:
+                tid = d["iditemtrabajo"]
+                if tid in herencia_moldeo:
+                    d["operario_asignado_id"] = herencia_moldeo[tid]["operario_id"]
+                    d["operario_asignado"] = herencia_moldeo[tid]["operario_nombre"]
+                if tid in herencia_noyos:
+                    d["responsable_noyos_id"] = herencia_noyos[tid]["operario_id"]
+                    d["responsable_noyos"] = herencia_noyos[tid]["operario_nombre"]
+        finally:
+            conn.close()
+
+    return {
+        "rows": result_rows,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "pages": max(1, (total + page_size - 1) // page_size),
+        "summary": {
+            "producidas": summary.get("producidas") or 0,
+            "rechazadas": summary.get("rechazadas") or 0,
+            "aprobadas": summary.get("aprobadas") or 0,
+            "entregadas": summary.get("entregadas") or 0,
+        },
+    }
 
 
 @app.get("/api/trabajos/pipeline")
 def get_trabajos_pipeline():
-    conn = get_db()
-    try:
-        est_desc = _est_map(conn)
-        rows = conn.execute("""
-            SELECT t.estadotrabajo                     as estado,
-                   COUNT(*)                            as n_ots,
-                   COALESCE(SUM(t.cantidad), 0)        as cant_pedida,
-                   COALESCE(SUM(t.cantidadproducida), 0) as producidas,
-                   COALESCE(SUM(t.cantidadaprobada),  0) as aprobadas
-            FROM Trabajos t
-            WHERE t.estadotrabajo IS NOT NULL
-              AND upper(t.estadotrabajo) NOT IN ('K','D','A','B')
-            GROUP BY t.estadotrabajo
-            ORDER BY n_ots DESC
-        """).fetchall()
-        total = sum(r["n_ots"] for r in rows)
-        estados = []
-        for r in rows:
-            cod = r["estado"]
-            estados.append({
-                "estado":      cod,
-                "label":       est_desc.get(cod, cod),
-                "n_ots":       r["n_ots"],
-                "cant_pedida": r["cant_pedida"],
-                "producidas":  r["producidas"],
-                "aprobadas":   r["aprobadas"],
-            })
-        return {"total": total, "estados": estados}
-    finally:
-        conn.close()
+    """Access directo (Fase 1: puro_access media) -- _est_map no toca la
+    base (devuelve el dict fijo _EST_LABELS), no hace falta conexión para
+    eso. Jet/ACE no tiene COALESCE ni Nz() fuera de VBA -- el `or 0` de
+    Python hace lo mismo, más simple que traducir cada SUM a IIF."""
+    est_desc = _est_map(None)
+    rows = access_directo.ejecutar("""
+        SELECT t.estadotrabajo as estado,
+               COUNT(*) as n_ots,
+               SUM(t.cantidad) as cant_pedida,
+               SUM(t.cantidadproducida) as producidas,
+               SUM(t.cantidadaprobada) as aprobadas
+        FROM Trabajos t
+        WHERE t.estadotrabajo IS NOT NULL
+          AND UCase(t.estadotrabajo) NOT IN ('K','D','A','B')
+        GROUP BY t.estadotrabajo
+        ORDER BY COUNT(*) DESC
+    """)
+    total = sum(r["n_ots"] for r in rows)
+    estados = []
+    for r in rows:
+        cod = r["estado"]
+        estados.append({
+            "estado":      cod,
+            "label":       est_desc.get(cod, cod),
+            "n_ots":       r["n_ots"],
+            "cant_pedida": r["cant_pedida"] or 0,
+            "producidas":  r["producidas"] or 0,
+            "aprobadas":   r["aprobadas"] or 0,
+        })
+    return {"total": total, "estados": estados}
 
 
 @app.get("/api/trabajos/{trabajo_id}")
 def get_trabajo_detail(trabajo_id: int):
     conn = get_db()
     try:
-        est_desc = _est_map(conn)
-        row = conn.execute("""
+        est_desc = _est_map(None)
+        row = _access_first("""
             SELECT
                 t.iditemtrabajo, t.iditempedido, t.origen,
                 t.códfundición, t.cuño, t.cantidad, t.fechaprevista,
@@ -7067,28 +7866,24 @@ def get_trabajo_detail(trabajo_id: int):
                 t.piezasentacho, t.piezassueltas, t.obsot,
                 t.cantidadfundida, t.iditemproducción,
                 p.nropedido, p.códigocliente, p.fechapedido,
-                COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
+                IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
                 idp.cantidadpedida, idp.fechadeentrega,
                 np.id as pieza_id, np.nombrepieza,
                 np.códcliente as cod_pieza_cliente,
                 np.códigopiezapuestoporcliente as codigo_pieza,
-                np."acuñar_" as acunar, np."emitirinforme_" as emitirinforme,
-                np."últimocuño" as ultimo_cuno,
+                np.[acuñar?] as acunar, np.[emitirinforme?] as emitirinforme,
+                np.[últimocuño] as ultimo_cuno,
                 r1.apellidoynombreresponsable as responsable_nombre,
-                mat.norma as material_nombre,
-                toa.operario_id as moldeador_asignado_id,
-                va.apellidoynombre as moldeador_asignado_nombre
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido
-            JOIN Pedidos p ON idp.idpedido = p.idpedido
-            JOIN Clientes c ON p.códigocliente = c.códigocliente
-            JOIN NombreDePiezas np ON idp.idpieza = np.id
-            LEFT JOIN Responsables r1 ON t.códigoresponsable1 = r1.códigoresponsable
-            LEFT JOIN Materiales mat ON t.códmaterial = mat.especificaciónmaterial
-            LEFT JOIN _trabajo_operario_asignado toa ON toa.trabajo_id = t.iditemtrabajo
-            LEFT JOIN _v_responsables va ON va.codigoresponsable = toa.operario_id
+                mat.norma as material_nombre
+            FROM (((((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+            INNER JOIN Pedidos p ON idp.idpedido = p.idpedido)
+            INNER JOIN Clientes c ON p.códigocliente = c.códigocliente)
+            INNER JOIN NombreDePiezas np ON idp.idpieza = np.id)
+            LEFT JOIN Responsables r1 ON t.códigoresponsable1 = r1.códigoresponsable)
+            LEFT JOIN Materiales mat ON t.códmaterial = CStr(mat.especificaciónmaterial)
             WHERE t.iditemtrabajo = ?
-        """, (trabajo_id,)).fetchone()
+        """, (trabajo_id,))
         if not row:
             raise HTTPException(404, f"Trabajo {trabajo_id} no encontrado")
         d = dict(row)
@@ -7097,47 +7892,50 @@ def get_trabajo_detail(trabajo_id: int):
         # real (código-responsable1, recien se completa al fundir) -- no lo
         # pisamos ni lo mezclamos con responsable_nombre, así el front puede
         # marcarlo distinto ("asignado" vs "responsable" confirmado).
-        if d["responsable_nombre"]:
-            d["moldeador_asignado_id"] = None
-            d["moldeador_asignado_nombre"] = None
-        elif not d.get("moldeador_asignado_id") and d.get("origen"):
-            heredado = _moldeo_asignacion_heredada(conn, d["origen"])
-            if heredado:
-                d["moldeador_asignado_id"] = heredado["operario_id"]
-                d["moldeador_asignado_nombre"] = heredado["operario_nombre"]
+        asignado = None
+        if not d["responsable_nombre"]:
+            _cargar_responsables_access(conn)
+            asignado = conn.execute("""
+                SELECT toa.operario_id, v.apellidoynombre AS operario_nombre
+                FROM _trabajo_operario_asignado toa
+                LEFT JOIN temp._v_responsables v ON v.codigoresponsable = toa.operario_id
+                WHERE toa.trabajo_id = ?
+            """, (trabajo_id,)).fetchone()
+            if not asignado and d["origen"]:
+                asignado = _moldeo_asignacion_heredada_batch_access(
+                    conn, {trabajo_id: d["origen"]},
+                ).get(trabajo_id)
+        d["moldeador_asignado_id"] = asignado["operario_id"] if asignado else None
+        d["moldeador_asignado_nombre"] = asignado["operario_nombre"] if asignado else None
 
-        noyeria = conn.execute("""
-            SELECT m.códigomodelo, m.nombremodelo, m.existencia,
-                   m.noyeríapasta   AS noy_pasta,
-                   m.noyeríashell   AS noy_shell,
-                   m.noyeríafenólica AS noy_fenolica,
-                   (SELECT fdm.enlacefotomodelo
-                    FROM FotosDeModelos fdm
-                    WHERE fdm."códigomodelo" = m."códigomodelo"
-                      AND fdm.habilitada = 'True'
-                    LIMIT 1) AS foto
+        noyeria = _access_first("""
+            SELECT TOP 1 m.códigomodelo, m.nombremodelo, m.existencia,
+                   m.noyeríapasta AS noy_pasta, m.noyeríashell AS noy_shell,
+                   m.noyeríafenólica AS noy_fenolica
             FROM PiezasPorModelo pm
-            JOIN Modelos m ON pm.códmodelo = m.códigomodelo
+            INNER JOIN Modelos m ON pm.códmodelo = m.códigomodelo
             WHERE pm.códpieza = ?
             ORDER BY m.existencia DESC, m.códigomodelo DESC
-            LIMIT 1
-        """, (d["pieza_id"],)).fetchone()
+        """, (d["pieza_id"],))
 
         prod = None
         if d.get("iditemproducción"):
-            prod = conn.execute("""
+            prod = _access_first("""
                 SELECT cantidadmoldeada, cantidadaprobada, tipomoldeo
-                FROM ItemProducción WHERE iditemproducción = ?
-            """, (d["iditemproducción"],)).fetchone()
+                FROM [ItemProducción] WHERE iditemproducción = ?
+            """, (d["iditemproducción"],))
 
         peso_molde = None
         if noyeria:
-            pm_row = conn.execute(
-                "SELECT pesodemolde FROM PesosDeMoldes WHERE id = ?",
-                (noyeria["códigomodelo"],)
-            ).fetchone()
-            if pm_row:
-                peso_molde = pm_row["pesodemolde"]
+            modelo_id = noyeria["códigomodelo"]
+            foto = _access_first("""
+                SELECT TOP 1 enlacefotomodelo
+                FROM FotosDeModelos
+                WHERE códigomodelo = ? AND habilitada = True
+            """, (modelo_id,))
+            noyeria["foto"] = foto["enlacefotomodelo"] if foto else None
+            pm_row = _access_first("SELECT pesodemolde FROM PesosDeMoldes WHERE id = ?", (modelo_id,))
+            peso_molde = pm_row["pesodemolde"] if pm_row else None
 
         return {
             "trabajo": d,
@@ -7159,31 +7957,68 @@ def get_trabajo_detail(trabajo_id: int):
 # directa (moldeo "sin OT", para stock) -- nunca las dos. Por eso la consulta
 # resuelve pieza/cliente por dos caminos (via la OT, o directo desde
 # NombreDePiezas) y se queda con el que corresponda con COALESCE.
-_MOLDEO_SELECT = """
+_MOLDEO_SELECT_PROPIO = """
     SELECT m.id, m.fecha, m.trabajo_id, m.pieza_id, m.operario_id, m.cantidad_cajas,
            m.cajas_sin_cerrar, m.cantidad_noyos, m.nota, m.grupo_id, m.cantidad_piezas,
            m.conjunto_datos, m.creado_por_legajo, m.creado_en,
-           v.apellidoynombre AS operario_nombre,
-           t.estadotrabajo,
-           COALESCE(np_ot.nombrepieza, np_dir.nombrepieza) AS nombrepieza,
-           COALESCE(np_ot.códigopiezapuestoporcliente, np_dir.códigopiezapuestoporcliente) AS codigo_pieza,
-           COALESCE(c_ot.nombrefantasía, c_ot.nombrecliente, c_dir.nombrefantasía, c_dir.nombrecliente) AS cliente_nombre
+           v.apellidoynombre AS operario_nombre
     FROM _produccion_moldeo m
-    LEFT JOIN _v_responsables v      ON v.codigoresponsable = m.operario_id
-    LEFT JOIN Trabajos t             ON t.iditemtrabajo = m.trabajo_id
-    LEFT JOIN ItemDetallePedido idp  ON t.iditempedido = idp.iditempedido
-    LEFT JOIN Pedidos p_ot           ON idp.idpedido = p_ot.idpedido
-    LEFT JOIN Clientes c_ot          ON p_ot.códigocliente = c_ot.códigocliente
-    LEFT JOIN NombreDePiezas np_ot   ON idp.idpieza = np_ot.id
-    LEFT JOIN NombreDePiezas np_dir  ON np_dir.id = m.pieza_id
-    LEFT JOIN Clientes c_dir         ON np_dir.códcliente = c_dir.códigocliente
+    LEFT JOIN temp._v_responsables v ON v.codigoresponsable = m.operario_id
 """
 
 
+def _moldeo_rows_enriquecidas(conn: sqlite3.Connection, extra_sql: str, params: list) -> list[dict]:
+    """Antes era un solo JOIN SQLite (_MOLDEO_SELECT) que mezclaba la tabla
+    propia _produccion_moldeo con Trabajos/ItemDetallePedido/Pedidos/
+    Clientes/NombreDePiezas de Access -- ahora son dos consultas (lo propio
+    acá, lo de Access en access_directo.ejecutar) combinadas en Python por
+    trabajo_id/pieza_id, mismo criterio de COALESCE que antes (la OT primero;
+    la pieza directa -- m.pieza_id -- es el fallback de la producción de
+    stock sin OT, primera clase)."""
+    _cargar_responsables_access(conn)
+    rows = [dict(r) for r in conn.execute(_MOLDEO_SELECT_PROPIO + extra_sql, params).fetchall()]
+    if not rows:
+        return rows
+
+    por_trabajo, por_pieza = _moldeo_referencias_access(
+        {r["trabajo_id"] for r in rows if r["trabajo_id"] is not None},
+        {r["pieza_id"] for r in rows if r["pieza_id"] is not None},
+    )
+    for r in rows:
+        ot  = por_trabajo.get(r["trabajo_id"]) if r["trabajo_id"] is not None else None
+        dir_ = por_pieza.get(r["pieza_id"]) if r["pieza_id"] is not None else None
+        r["estadotrabajo"]  = ot["estadotrabajo"] if ot else None
+        r["nombrepieza"]    = (ot and ot.get("nombrepieza"))    or (dir_ and dir_.get("nombrepieza"))
+        r["codigo_pieza"]   = (ot and ot.get("codigo_pieza"))   or (dir_ and dir_.get("codigo_pieza"))
+        r["cliente_nombre"] = (ot and ot.get("cliente_nombre")) or (dir_ and dir_.get("cliente_nombre"))
+    return rows
+
+
+def _moldeo_referencias_access(trabajo_ids: set[int], pieza_ids: set[int]) -> tuple[dict, dict]:
+    trabajos = _consultar_ids_access("""
+        SELECT t.iditemtrabajo, t.estadotrabajo, t.idpesopieza, np.id AS pieza_id, np.coefcompl,
+               np.nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre
+        FROM ((((Trabajos t
+            LEFT JOIN ItemDetallePedido idp ON t.iditempedido = idp.iditempedido)
+            LEFT JOIN Pedidos p ON idp.idpedido = p.idpedido)
+            LEFT JOIN Clientes c ON p.códigocliente = c.códigocliente)
+            LEFT JOIN NombreDePiezas np ON idp.idpieza = np.id)
+        WHERE t.iditemtrabajo IN ({ids})
+    """, trabajo_ids)
+    piezas = _consultar_ids_access("""
+        SELECT np.id, np.coefcompl, np.nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre
+        FROM NombreDePiezas np LEFT JOIN Clientes c ON np.códcliente = c.códigocliente
+        WHERE np.id IN ({ids})
+    """, pieza_ids)
+    return ({r["iditemtrabajo"]: r for r in trabajos}, {r["id"]: r for r in piezas})
+
+
 def _moldeo_dict(r) -> dict:
-    """Fila de _MOLDEO_SELECT como dict, con la foto del conjunto (JSON en la
-    columna conjunto_datos) ya parseada bajo la clave `conjunto` -- None si
-    la carga no es de un conjunto."""
+    """Fila de _moldeo_rows_enriquecidas como dict, con la foto del conjunto
+    (JSON en la columna conjunto_datos) ya parseada bajo la clave `conjunto`
+    -- None si la carga no es de un conjunto."""
     d = dict(r)
     raw = d.pop("conjunto_datos", None)
     try:
@@ -7194,8 +8029,8 @@ def _moldeo_dict(r) -> dict:
 
 
 def _moldeo_row(conn: sqlite3.Connection, entry_id: int) -> Optional[dict]:
-    r = conn.execute(_MOLDEO_SELECT + " WHERE m.id = ?", (entry_id,)).fetchone()
-    return _moldeo_dict(r) if r else None
+    rows = _moldeo_rows_enriquecidas(conn, "WHERE m.id = ?", [entry_id])
+    return _moldeo_dict(rows[0]) if rows else None
 
 
 # Foto FIJA de un conjunto para guardarla junto con cada carga suya (columna
@@ -7211,31 +8046,25 @@ def _moldeo_conjunto_snapshot(conn: sqlite3.Connection, grupo_id: int, fecha: st
     miembros = [r["trabajo_id"] for r in conn.execute(
         "SELECT trabajo_id FROM _moldeo_grupo_ot WHERE grupo_id=? ORDER BY trabajo_id", (grupo_id,)
     ).fetchall()]
-    ots = []
-    for tid in miembros:
-        r = conn.execute(
-            "SELECT np.nombrepieza AS nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza, "
-            "       COALESCE(c.nombrefantasía, c.nombrecliente) AS cliente_nombre "
-            "FROM Trabajos t "
-            "LEFT JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido "
-            "LEFT JOIN Pedidos p ON p.idpedido = idp.idpedido "
-            "LEFT JOIN Clientes c ON c.códigocliente = p.códigocliente "
-            "LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza "
-            "WHERE t.iditemtrabajo = ?", (tid,)
-        ).fetchone()
-        ots.append({
+    trabajos, _ = _moldeo_referencias_access(set(miembros), set())
+    ots = [
+        {
             "trabajo_id": tid,
-            "nombrepieza": r["nombrepieza"] if r else None,
-            "codigo_pieza": r["codigo_pieza"] if r else None,
-            "cliente_nombre": r["cliente_nombre"] if r else None,
-        })
+            "nombrepieza": trabajos.get(tid, {}).get("nombrepieza"),
+            "codigo_pieza": trabajos.get(tid, {}).get("codigo_pieza"),
+            "cliente_nombre": trabajos.get(tid, {}).get("cliente_nombre"),
+        }
+        for tid in miembros
+    ]
+
+    _cargar_responsables_access(conn)
 
     def roster(tabla: str) -> list:  # tabla: siempre un literal fijo de abajo
         nombres: dict = {}
         for tid in miembros:
             for r in conn.execute(
                 f"SELECT x.operario_id, v.apellidoynombre AS nombre FROM {tabla} x "
-                f"LEFT JOIN _v_responsables v ON v.codigoresponsable = x.operario_id "
+                f"LEFT JOIN temp._v_responsables v ON v.codigoresponsable = x.operario_id "
                 f"WHERE x.trabajo_id = ?", (tid,)
             ).fetchall():
                 nombres.setdefault(r["operario_id"], r["nombre"] or f"#{r['operario_id']}")
@@ -7254,138 +8083,121 @@ def _moldeo_conjunto_snapshot(conn: sqlite3.Connection, grupo_id: int, fecha: st
     return snap
 
 
-def _moldeo_asignacion_heredada(conn: sqlite3.Connection, origen_id: Optional[int], max_saltos: int = 20,
-                                 tabla: str = "_trabajo_operario_asignado") -> Optional[dict]:
-    """Cuando una OT no llega a fundirse entera, Access genera un reemplazo
-    (Trabajos.origen -> la OT vieja) por lo que falta -- y el reemplazo puede
-    a su vez generar otro reemplazo, encadenando origen varios niveles (viable
-    en datos reales, ver ~1700 cadenas de 2+ niveles). Esta funcion camina esa
-    cadena hacia atras buscando la asignacion mas reciente, para que el
-    reemplazo herede solo quien ya estaba moldeando en vez de arrancar
-    "sin asignar" -- se llama solo cuando la OT no tiene asignacion propia.
-    tabla: _trabajo_operario_asignado (responsable de moldeo, default) o
-    _trabajo_responsable_noyos -- misma cadena, mismo criterio, distinto rol.
-    Nunca recibe entrada de usuario, siempre uno de esos dos literales fijos."""
-    visto = set()
-    actual = origen_id
-    saltos = 0
-    while actual and saltos < max_saltos and actual not in visto:
-        visto.add(actual)
-        row = conn.execute(
-            f"SELECT toa.operario_id, v.apellidoynombre AS operario_nombre "
-            f"FROM {tabla} toa "
-            f"LEFT JOIN _v_responsables v ON v.codigoresponsable = toa.operario_id "
-            f"WHERE toa.trabajo_id = ?",
-            (actual,)
-        ).fetchone()
-        if row:
-            return dict(row)
-        sig = conn.execute("SELECT origen FROM Trabajos WHERE iditemtrabajo=?", (actual,)).fetchone()
-        actual = sig["origen"] if sig else None
-        saltos += 1
-    return None
+def _moldeo_heredar_por_origen(
+    conn: sqlite3.Connection, origenes: dict[int, Optional[int]], tabla: str, max_saltos: int = 20,
+) -> dict[int, list[dict]]:
+    """Resuelve el primer eslabón con asignaciones por OT, un salto por lote."""
+    resultado: dict[int, list[dict]] = {}
+    actual = {tid: origen for tid, origen in origenes.items() if origen}
+    if not actual:
+        return resultado
+    _cargar_responsables_access(conn)
+    vistos: dict[int, set[int]] = {tid: set() for tid in actual}
+    for _ in range(max_saltos):
+        if not actual:
+            break
+        eslabones = sorted(set(actual.values()))
+        propios: dict[int, list[dict]] = {}
+        # SQLite y ACE tienen límites distintos de parámetros por consulta.
+        for i in range(0, len(eslabones), 500):
+            lote = eslabones[i:i + 500]
+            ph = ",".join("?" * len(lote))
+            for r in conn.execute(f"""
+                SELECT a.trabajo_id, a.operario_id, v.apellidoynombre AS operario_nombre
+                FROM {tabla} a LEFT JOIN temp._v_responsables v ON v.codigoresponsable = a.operario_id
+                WHERE a.trabajo_id IN ({ph})
+            """, lote):
+                propios.setdefault(r["trabajo_id"], []).append({
+                    "operario_id": r["operario_id"], "operario_nombre": r["operario_nombre"],
+                })
 
-
-def _moldeo_responsables_heredados(conn: sqlite3.Connection, origen_id: Optional[int], tabla: str,
-                                    max_saltos: int = 20) -> list:
-    """Como _moldeo_asignacion_heredada, pero para un rol N a N (tabla:
-    _trabajo_responsable_moldeo o _trabajo_responsables_noyos): la OT
-    reemplazo hereda TODOS los responsables de la OT mas reciente de la
-    cadena que tenga alguno, no solo uno -- si dos personas estaban
-    moldeando (o haciendo noyos de) la OT vieja, las dos siguen apareciendo
-    en el reemplazo. Nunca recibe entrada de usuario, siempre uno de esos
-    dos literales fijos.
-
-    Para responsable de moldeo, si un eslabon de la cadena no tiene nada en
-    nuestra tabla propia, se prueba con Trabajos.códigoresponsable1 (el
-    campo que Access llena recien al fundir, ver responsable_confirmado en
-    get_trabajos) antes de seguir subiendo -- el eslabon mas comun de la
-    cadena es justo una OT que ya se fundio (Access genera el reemplazo por
-    lo que falto y la OT vieja pasa a Fundido en el mismo momento, nunca
-    conviven las dos en el mismo estado), y si esa OT nunca paso por esta
-    pantalla mientras estaba abierta (o se fundio antes de que existiera
-    esta funcionalidad) nuestra tabla no tiene nada aunque Access si sepa
-    quien la hizo. Responsable de noyos no tiene equivalente en Access, asi
-    que este fallback no aplica para esa tabla."""
-    visto = set()
-    actual = origen_id
-    saltos = 0
-    while actual and saltos < max_saltos and actual not in visto:
-        visto.add(actual)
-        rows = conn.execute(
-            f"SELECT rm.operario_id, v.apellidoynombre AS operario_nombre "
-            f"FROM {tabla} rm "
-            f"LEFT JOIN _v_responsables v ON v.codigoresponsable = rm.operario_id "
-            f"WHERE rm.trabajo_id = ?",
-            (actual,)
-        ).fetchall()
-        if rows:
-            return [dict(r) for r in rows]
+        faltantes = set(eslabones) - propios.keys()
         if tabla == "_trabajo_responsable_moldeo":
-            confirmado = conn.execute(
-                "SELECT t.códigoresponsable1 AS operario_id, r.apellidoynombreresponsable AS operario_nombre "
-                "FROM Trabajos t LEFT JOIN Responsables r ON r.códigoresponsable = t.códigoresponsable1 "
-                "WHERE t.iditemtrabajo = ? AND t.códigoresponsable1 IS NOT NULL",
-                (actual,)
-            ).fetchone()
-            if confirmado:
-                return [dict(confirmado)]
-        sig = conn.execute("SELECT origen FROM Trabajos WHERE iditemtrabajo=?", (actual,)).fetchone()
-        actual = sig["origen"] if sig else None
-        saltos += 1
-    return []
+            # Access carga el responsable confirmado cuando la OT se funde.
+            sql = """
+                SELECT t.iditemtrabajo, t.origen, t.códigoresponsable1 AS operario_id,
+                       r.apellidoynombreresponsable AS operario_nombre
+                FROM Trabajos t LEFT JOIN Responsables r ON r.códigoresponsable = t.códigoresponsable1
+                WHERE t.iditemtrabajo IN ({ids})
+            """
+        else:
+            sql = "SELECT iditemtrabajo, origen FROM Trabajos WHERE iditemtrabajo IN ({ids})"
+        siguientes = {}
+        for r in _consultar_ids_access(sql, faltantes):
+            tid = r["iditemtrabajo"]
+            siguiente_operario = r.get("operario_id")
+            if siguiente_operario is not None:
+                propios[tid] = [{"operario_id": siguiente_operario, "operario_nombre": r["operario_nombre"]}]
+            siguientes[tid] = r["origen"]
+
+        nuevo_actual = {}
+        for tid, eslabon in actual.items():
+            if eslabon in propios:
+                resultado[tid] = propios[eslabon]
+                continue
+            vistos[tid].add(eslabon)
+            origen = siguientes.get(eslabon)
+            if origen and origen not in vistos[tid]:
+                nuevo_actual[tid] = origen
+        actual = nuevo_actual
+    return resultado
 
 
-def _moldeo_heredar_responsables_si_corresponde(conn: sqlite3.Connection, trabajo_id: int,
-                                                 origen_id: Optional[int], tabla: str) -> None:
-    """Materializa (INSERT real, no solo la respuesta) los responsables (de
-    moldeo o de noyos, segun `tabla`) heredados de la cadena de origen la
-    primera vez que se lee una OT reemplazo sin responsables propios -- a
-    partir de ahi son filas reales, editables (agregar/quitar) igual que si
-    se hubieran elegido a mano; no hace falta acordarse de "esto es
-    heredado" en ningun otro lado. No comitea -- el llamador decide cuando
-    (una vez para una OT, una vez al final de un lote para el bulk fetch)."""
-    if not origen_id:
+def _moldeo_asignacion_heredada_batch_access(
+    conn: sqlite3.Connection, origenes: dict[int, Optional[int]], tabla: str = "_trabajo_operario_asignado",
+) -> dict[int, dict]:
+    return {tid: asignados[0] for tid, asignados in _moldeo_heredar_por_origen(conn, origenes, tabla).items()}
+
+
+def _moldeo_heredar_responsables_si_corresponde(
+    conn: sqlite3.Connection, origenes: dict[int, Optional[int]], tabla: str,
+) -> None:
+    pendientes = {tid: origen for tid, origen in origenes.items() if origen}
+    if not pendientes:
         return
-    ya_tiene = conn.execute(
-        f"SELECT 1 FROM {tabla} WHERE trabajo_id=?", (trabajo_id,)
-    ).fetchone()
-    if ya_tiene:
-        return
-    heredados = _moldeo_responsables_heredados(conn, origen_id, tabla)
-    if not heredados:
-        return
+    for r in conn.execute(f"SELECT DISTINCT trabajo_id FROM {tabla}"):
+        pendientes.pop(r["trabajo_id"], None)
+    heredados = _moldeo_heredar_por_origen(conn, pendientes, tabla)
     ahora = datetime.now().isoformat()
-    for h in heredados:
-        conn.execute(
-            f"INSERT OR IGNORE INTO {tabla} (trabajo_id, operario_id, asignado_en) VALUES (?,?,?)",
-            (trabajo_id, h["operario_id"], ahora)
-        )
+    conn.executemany(
+        f"INSERT OR IGNORE INTO {tabla} (trabajo_id, operario_id, asignado_en) VALUES (?,?,?)",
+        ((tid, h["operario_id"], ahora) for tid, asignados in heredados.items() for h in asignados),
+    )
 
 
-def _moldeo_grupo_resolver_ot_actual(conn: sqlite3.Connection, trabajo_id: int, max_saltos: int = 20) -> int:
-    """Un conjunto (_moldeo_grupo_ot) guarda la OT actual de cada miembro. Si
-    esa OT se reemplaza (Trabajos.origen/reemplazogenerado -- ver
-    _moldeo_asignacion_heredada para la cadena hacia atras), el conjunto
-    tiene que seguir la cadena hacia ADELANTE para no quedarse marcando una
-    OT vieja que ya no se puede cargar. Mismo shape que el walker hacia
-    atras, con guarda de ciclos, pero caminando reemplazogenerado."""
-    visto = set()
+def _moldeo_roster(conn: sqlite3.Connection, tabla: str, trabajo_id: int | None = None) -> list[dict]:
+    _cargar_responsables_access(conn)
+    columnas = "a.trabajo_id, " if trabajo_id is None else ""
+    filtro = "WHERE a.trabajo_id = ?" if trabajo_id is not None else ""
+    return [dict(r) for r in conn.execute(f"""
+        SELECT {columnas}a.operario_id, v.apellidoynombre AS operario_nombre
+        FROM {tabla} a LEFT JOIN temp._v_responsables v ON v.codigoresponsable = a.operario_id
+        {filtro}
+        ORDER BY a.trabajo_id, a.asignado_en
+    """, (trabajo_id,) if trabajo_id is not None else ())]
+
+
+def _moldeo_grupo_ot_actual(trabajo_id: int, cache: dict[int, dict | None], max_saltos: int = 20) -> tuple[int, str | None]:
+    """Sigue la cadena de reemplazos y conserva la última OT que existe."""
     actual = trabajo_id
-    saltos = 0
-    while actual and saltos < max_saltos and actual not in visto:
-        visto.add(actual)
-        sig = conn.execute(
-            "SELECT reemplazogenerado FROM Trabajos WHERE iditemtrabajo=?", (actual,)
-        ).fetchone()
-        siguiente = sig["reemplazogenerado"] if sig else None
-        if not siguiente or not conn.execute(
-            "SELECT 1 FROM Trabajos WHERE iditemtrabajo=?", (siguiente,)
-        ).fetchone():
+    estado = None
+    vistos = set()
+    for _ in range(max_saltos + 1):
+        if actual not in cache:
+            cache[actual] = _access_first("""
+                SELECT estadotrabajo, reemplazogenerado FROM Trabajos WHERE iditemtrabajo = ?
+            """, (actual,))
+        row = cache[actual]
+        if not row:
+            break
+        trabajo_id = actual
+        estado = row["estadotrabajo"]
+        vistos.add(actual)
+        siguiente = row["reemplazogenerado"]
+        if not siguiente or siguiente in vistos:
             break
         actual = siguiente
-        saltos += 1
-    return actual
+    return trabajo_id, estado
 
 
 def _moldeo_validar_body(conn: sqlite3.Connection, body: dict) -> tuple:
@@ -7406,14 +8218,14 @@ def _moldeo_validar_body(conn: sqlite3.Connection, body: dict) -> tuple:
             trabajo_id = int(trabajo_id_raw)
         except (TypeError, ValueError):
             raise HTTPException(400, "OT inválida")
-        if not conn.execute("SELECT 1 FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone():
+        if not _access_first("SELECT 1 FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)):
             raise HTTPException(404, f"OT {trabajo_id} no encontrada")
     else:
         try:
             pieza_id = int(pieza_id_raw)
         except (TypeError, ValueError):
             raise HTTPException(400, "pieza inválida")
-        if not conn.execute("SELECT 1 FROM NombreDePiezas WHERE id=?", (pieza_id,)).fetchone():
+        if not _access_first("SELECT 1 FROM NombreDePiezas WHERE id=?", (pieza_id,)):
             raise HTTPException(404, f"Pieza {pieza_id} no encontrada")
 
     try:
@@ -7449,7 +8261,7 @@ def _moldeo_validar_body(conn: sqlite3.Connection, body: dict) -> tuple:
         raise HTTPException(400, "la cantidad de noyos no puede ser negativa")
     # Cajas compartidas (grupo_id): la unidad de estas filas es piezas, no
     # cajas -- cantidad_cajas/sin_cerrar/noyos no aplican (quedan en 0/None)
-    # y en cambio cantidad_piezas es obligatoria. Ver _MOLDEO_KG_CTE, que
+    # y en cambio cantidad_piezas es obligatoria. Ver _cargar_datos_productividad, que
     # multiplica por una u otra columna segun haya grupo_id.
     grupo_id_raw = body.get("grupo_id")
     grupo_id = None
@@ -7469,7 +8281,7 @@ def _moldeo_validar_body(conn: sqlite3.Connection, body: dict) -> tuple:
             raise HTTPException(400, "la cantidad de piezas del conjunto tiene que ser mayor a cero")
     elif cantidad == 0 and sin_cerrar == 0 and noyos == 0:
         raise HTTPException(400, "ingresá cajas cerradas, cajas sin cerrar o noyos")
-    if not conn.execute("SELECT 1 FROM _v_responsables WHERE codigoresponsable=?", (operario_id,)).fetchone():
+    if not _responsable_existe(conn, operario_id):
         raise HTTPException(404, f"Operario {operario_id} no encontrado")
     # Nunca obligatoria -- es la unica trazabilidad de un pedido informal
     # (sin OT ni pedido real detras), pero forzarla rompería cargas viejas o
@@ -7481,17 +8293,20 @@ def _moldeo_validar_body(conn: sqlite3.Connection, body: dict) -> tuple:
 
 @app.get("/api/produccion_moldeo/con_carga")
 def get_produccion_moldeo_con_carga(user: dict = Depends(_get_auth_user)):
-    """IDs de Trabajo con al menos una carga registrada, sin importar la fecha
-    -- Cargar moldeo lo usa para decidir qué OT entran en el filtro por
+    """IDs de Trabajo con al menos una carga registrada, sin importar la
+    fecha -- Cargar moldeo lo usa para decidir qué OT entran en el filtro por
     defecto (_moldeoOtsVisiblesPorCarga en el frontend) en vez de mirar solo
-    el día que se está viendo: una OT en la que se sigue cargando produccion
-    día a día no tiene por qué desaparecer de la vista por defecto el día que
-    todavía no se cargó nada. Las OT ya Fundidas quedan igual ocultas por el
-    filtro aparte "Ver fundidas" (destildado por defecto), así que no hace
-    falta acotar por fecha ni por estado acá."""
+    el día que se está viendo: una OT en la que se sigue cargando producción
+    día a día no tiene por qué desaparecer de la vista por defecto el día
+    que todavía no se cargó nada. Una OT Fundida sigue oculta por el filtro
+    aparte "Ver fundidas" (destildado por defecto) aunque tenga carga
+    reciente -- eso es a propósito, no hace falta mirarla más una vez que
+    salió de producción."""
     conn = get_db()
     try:
-        rows = conn.execute("SELECT DISTINCT trabajo_id FROM _produccion_moldeo WHERE trabajo_id IS NOT NULL").fetchall()
+        rows = conn.execute(
+            "SELECT DISTINCT trabajo_id FROM _produccion_moldeo WHERE trabajo_id IS NOT NULL"
+        ).fetchall()
         return [r["trabajo_id"] for r in rows]
     finally:
         conn.close()
@@ -7511,7 +8326,7 @@ def get_produccion_moldeo(
         if trabajo_id:  where.append("m.trabajo_id = ?");  params.append(trabajo_id)
         if operario_id: where.append("m.operario_id = ?"); params.append(operario_id)
         wsql = ("WHERE " + " AND ".join(where)) if where else ""
-        rows = conn.execute(f"{_MOLDEO_SELECT} {wsql} ORDER BY m.id DESC", params).fetchall()
+        rows = _moldeo_rows_enriquecidas(conn, f"{wsql} ORDER BY m.id DESC", params)
         return [_moldeo_dict(r) for r in rows]
     finally:
         conn.close()
@@ -7534,8 +8349,9 @@ async def post_produccion_moldeo(req: Request, user: dict = Depends(_get_auth_us
             (fecha, trabajo_id, pieza_id, operario_id, cantidad, sin_cerrar, noyos, nota, grupo_id, cantidad_piezas, conjunto_datos, user["legajo"], datetime.now().isoformat())
         )
         new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        row = _moldeo_row(conn, new_id)
         conn.commit()
-        return _moldeo_row(conn, new_id)
+        return row
     finally:
         conn.close()
 
@@ -7564,8 +8380,9 @@ async def put_produccion_moldeo(entry_id: int, req: Request, user: dict = Depend
             "UPDATE _produccion_moldeo SET fecha=?, trabajo_id=?, pieza_id=?, operario_id=?, cantidad_cajas=?, cajas_sin_cerrar=?, cantidad_noyos=?, nota=?, grupo_id=?, cantidad_piezas=?, conjunto_datos=? WHERE id=?",
             (fecha, trabajo_id, pieza_id, operario_id, cantidad, sin_cerrar, noyos, nota, grupo_id, cantidad_piezas, conjunto_datos, entry_id)
         )
+        row = _moldeo_row(conn, entry_id)
         conn.commit()
-        return _moldeo_row(conn, entry_id)
+        return row
     finally:
         conn.close()
 
@@ -7590,27 +8407,34 @@ def delete_produccion_moldeo(entry_id: int, user: dict = Depends(_get_auth_user)
 def get_moldeo_grupos(user: dict = Depends(_get_auth_user)):
     conn = get_db()
     try:
-        grupos = conn.execute("SELECT id FROM _moldeo_grupo WHERE activo=1").fetchall()
+        miembros_por_grupo: dict[int, list] = {}
+        for m in conn.execute("""
+            SELECT m.id, m.grupo_id, m.trabajo_id, g.creado_en
+            FROM _moldeo_grupo_ot m JOIN _moldeo_grupo g ON g.id = m.grupo_id
+            WHERE g.activo = 1
+            ORDER BY g.id, m.id
+        """):
+            miembros_por_grupo.setdefault(m["grupo_id"], []).append(m)
+        ids = {m["trabajo_id"] for miembros in miembros_por_grupo.values() for m in miembros}
+        cache: dict[int, dict | None] = dict.fromkeys(ids)
+        for r in _consultar_ids_access("""
+            SELECT iditemtrabajo, estadotrabajo, reemplazogenerado
+            FROM Trabajos WHERE iditemtrabajo IN ({ids})
+        """, ids):
+            cache[r["iditemtrabajo"]] = r
         result = []
-        for g in grupos:
-            grupo_id = g["id"]
-            miembros = conn.execute(
-                "SELECT id, trabajo_id FROM _moldeo_grupo_ot WHERE grupo_id=?", (grupo_id,)
-            ).fetchall()
+        cambios = []
+        for grupo_id, miembros in miembros_por_grupo.items():
             trabajo_ids = []
             for m in miembros:
-                actual = _moldeo_grupo_resolver_ot_actual(conn, m["trabajo_id"])
+                actual, estado = _moldeo_grupo_ot_actual(m["trabajo_id"], cache)
                 if actual != m["trabajo_id"]:
-                    conn.execute(
-                        "UPDATE _moldeo_grupo_ot SET trabajo_id=? WHERE id=?", (actual, m["id"])
-                    )
-                estado = conn.execute(
-                    "SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (actual,)
-                ).fetchone()
-                if estado and estado["estadotrabajo"] in ("P", "I"):
+                    cambios.append((actual, m["id"], m["trabajo_id"]))
+                if estado in ("P", "I", "O", "C"):
                     trabajo_ids.append(actual)
             if trabajo_ids:
-                result.append({"grupo_id": grupo_id, "trabajo_ids": trabajo_ids})
+                result.append({"grupo_id": grupo_id, "trabajo_ids": trabajo_ids, "creado_en": miembros[0]["creado_en"]})
+        conn.executemany("UPDATE _moldeo_grupo_ot SET trabajo_id=? WHERE id=? AND trabajo_id=?", cambios)
         conn.commit()
         return result
     finally:
@@ -7629,9 +8453,11 @@ async def post_moldeo_grupos(req: Request, user: dict = Depends(_get_auth_user))
         raise HTTPException(400, "un conjunto necesita al menos 2 OT")
     conn = get_db()
     try:
-        for tid in trabajo_ids:
-            if not conn.execute("SELECT 1 FROM Trabajos WHERE iditemtrabajo=?", (tid,)).fetchone():
-                raise HTTPException(404, f"OT {tid} no encontrada")
+        existentes = {r["iditemtrabajo"] for r in _consultar_ids_access(
+            "SELECT iditemtrabajo FROM Trabajos WHERE iditemtrabajo IN ({ids})", trabajo_ids,
+        )}
+        if faltantes := set(trabajo_ids) - existentes:
+            raise HTTPException(404, f"OT {min(faltantes)} no encontrada")
         ahora = datetime.now().isoformat()
         conn.execute(
             "INSERT INTO _moldeo_grupo (creado_por_legajo, creado_en, activo) VALUES (?,?,1)",
@@ -7642,6 +8468,49 @@ async def post_moldeo_grupos(req: Request, user: dict = Depends(_get_auth_user))
             conn.execute(
                 "INSERT INTO _moldeo_grupo_ot (grupo_id, trabajo_id) VALUES (?,?)", (grupo_id, tid)
             )
+        conn.commit()
+        return {"grupo_id": grupo_id, "trabajo_ids": trabajo_ids}
+    finally:
+        conn.close()
+
+
+# Modifica qué OT forman un conjunto ya activo, sin romperlo y recrearlo --
+# eso le haría perder su identidad (id nuevo, y las cargas ya guardadas con
+# el grupo_id viejo quedarían "huérfanas" de un conjunto que ya no existe,
+# aunque su conjunto_datos siga intacto como historial). Sincroniza
+# _moldeo_grupo_ot contra el set nuevo (agrega lo que falta, borra lo que ya
+# no corresponde) en vez de vaciar y reinsertar todo -- mismo criterio que el
+# resto de la app para relaciones N a N (ver _moldeo_grupo_ot arriba).
+# Las cargas ya guardadas (_produccion_moldeo.grupo_id/conjunto_datos) no se
+# tocan: una OT que se saca del conjunto sigue teniendo su historial con ese
+# grupo_id, tal como "Romper conjunto" ya respeta.
+@app.put("/api/moldeo/grupos/{grupo_id}")
+async def put_moldeo_grupo(grupo_id: int, req: Request, user: dict = Depends(_get_auth_user)):
+    body = await req.json()
+    trabajo_ids_raw = body.get("trabajo_ids") or []
+    try:
+        trabajo_ids = sorted({int(t) for t in trabajo_ids_raw})
+    except (TypeError, ValueError):
+        raise HTTPException(400, "OT inválidas")
+    if len(trabajo_ids) < 2:
+        raise HTTPException(400, "un conjunto necesita al menos 2 OT")
+    conn = get_db()
+    try:
+        if not conn.execute("SELECT 1 FROM _moldeo_grupo WHERE id=? AND activo=1", (grupo_id,)).fetchone():
+            raise HTTPException(404, f"Conjunto {grupo_id} no encontrado")
+        existentes = {r["iditemtrabajo"] for r in _consultar_ids_access(
+            "SELECT iditemtrabajo FROM Trabajos WHERE iditemtrabajo IN ({ids})", trabajo_ids,
+        )}
+        if faltantes := set(trabajo_ids) - existentes:
+            raise HTTPException(404, f"OT {min(faltantes)} no encontrada")
+        actuales = {r["trabajo_id"] for r in conn.execute(
+            "SELECT trabajo_id FROM _moldeo_grupo_ot WHERE grupo_id=?", (grupo_id,)
+        ).fetchall()}
+        nuevos = set(trabajo_ids)
+        for tid in actuales - nuevos:
+            conn.execute("DELETE FROM _moldeo_grupo_ot WHERE grupo_id=? AND trabajo_id=?", (grupo_id, tid))
+        for tid in nuevos - actuales:
+            conn.execute("INSERT INTO _moldeo_grupo_ot (grupo_id, trabajo_id) VALUES (?,?)", (grupo_id, tid))
         conn.commit()
         return {"grupo_id": grupo_id, "trabajo_ids": trabajo_ids}
     finally:
@@ -7678,7 +8547,7 @@ async def put_trabajo_asignar_operario(trabajo_id: int, req: Request, user: dict
     body = await req.json()
     conn = get_db()
     try:
-        t = conn.execute("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
+        t = _access_first("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
         if not t:
             raise HTTPException(404, f"OT {trabajo_id} no encontrada")
         if (t["estadotrabajo"] or "").upper() not in ("P", "I"):
@@ -7694,7 +8563,7 @@ async def put_trabajo_asignar_operario(trabajo_id: int, req: Request, user: dict
             operario_id = int(operario_raw)
         except (TypeError, ValueError):
             raise HTTPException(400, "operario inválido")
-        if not conn.execute("SELECT 1 FROM _v_responsables WHERE codigoresponsable=?", (operario_id,)).fetchone():
+        if not _responsable_existe(conn, operario_id):
             raise HTTPException(404, f"Operario {operario_id} no encontrado")
 
         conn.execute(
@@ -7718,7 +8587,7 @@ async def put_trabajo_asignar_responsable_noyos(trabajo_id: int, req: Request, u
     body = await req.json()
     conn = get_db()
     try:
-        t = conn.execute("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
+        t = _access_first("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
         if not t:
             raise HTTPException(404, f"OT {trabajo_id} no encontrada")
         if (t["estadotrabajo"] or "").upper() not in ("P", "I"):
@@ -7734,7 +8603,7 @@ async def put_trabajo_asignar_responsable_noyos(trabajo_id: int, req: Request, u
             operario_id = int(operario_raw)
         except (TypeError, ValueError):
             raise HTTPException(400, "operario inválido")
-        if not conn.execute("SELECT 1 FROM _v_responsables WHERE codigoresponsable=?", (operario_id,)).fetchone():
+        if not _responsable_existe(conn, operario_id):
             raise HTTPException(404, f"Operario {operario_id} no encontrado")
 
         conn.execute(
@@ -7752,14 +8621,7 @@ async def put_trabajo_asignar_responsable_noyos(trabajo_id: int, req: Request, u
 def get_trabajo_ayudantes(trabajo_id: int, user: dict = Depends(_get_auth_user)):
     conn = get_db()
     try:
-        rows = conn.execute(
-            "SELECT ta.operario_id, v.apellidoynombre AS operario_nombre "
-            "FROM _trabajo_ayudante ta "
-            "LEFT JOIN _v_responsables v ON v.codigoresponsable = ta.operario_id "
-            "WHERE ta.trabajo_id = ? ORDER BY ta.asignado_en",
-            (trabajo_id,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _moldeo_roster(conn, "_trabajo_ayudante", trabajo_id)
     finally:
         conn.close()
 
@@ -7772,25 +8634,29 @@ async def post_trabajo_ayudante(trabajo_id: int, req: Request, user: dict = Depe
     body = await req.json()
     conn = get_db()
     try:
-        t = conn.execute("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
+        t = _access_first("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
         if not t:
             raise HTTPException(404, f"OT {trabajo_id} no encontrada")
-        if (t["estadotrabajo"] or "").upper() not in ("P", "I"):
-            raise HTTPException(400, "Solo se pueden agregar ayudantes a una OT en estado Inicial o Programado")
+        # Mismo criterio que responsables_moldeo/responsables_noyos: 'O'
+        # (Impreso) y 'C' (Confirmado) son los reemplazos para moldear,
+        # activos en Cargar moldeo.
+        if (t["estadotrabajo"] or "").upper() not in ("P", "I", "O", "C"):
+            raise HTTPException(400, "Solo se pueden agregar ayudantes a una OT en estado Inicial, Programado, Impreso o Confirmado")
 
         try:
             operario_id = int(body.get("operario_id"))
         except (TypeError, ValueError):
             raise HTTPException(400, "operario inválido")
-        if not conn.execute("SELECT 1 FROM _v_responsables WHERE codigoresponsable=?", (operario_id,)).fetchone():
+        if not _responsable_existe(conn, operario_id):
             raise HTTPException(404, f"Operario {operario_id} no encontrado")
 
         conn.execute(
             "INSERT OR IGNORE INTO _trabajo_ayudante (trabajo_id, operario_id, asignado_en) VALUES (?,?,?)",
             (trabajo_id, operario_id, datetime.now().isoformat())
         )
+        rows = _moldeo_roster(conn, "_trabajo_ayudante", trabajo_id)
         conn.commit()
-        return get_trabajo_ayudantes(trabajo_id, user)
+        return rows
     finally:
         conn.close()
 
@@ -7816,13 +8682,7 @@ def get_moldeo_ayudantes(user: dict = Depends(_get_auth_user)):
     propio {trabajo_id: [ayudantes]} en el cliente."""
     conn = get_db()
     try:
-        rows = conn.execute(
-            "SELECT ta.trabajo_id, ta.operario_id, v.apellidoynombre AS operario_nombre "
-            "FROM _trabajo_ayudante ta "
-            "LEFT JOIN _v_responsables v ON v.codigoresponsable = ta.operario_id "
-            "ORDER BY ta.trabajo_id, ta.asignado_en"
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _moldeo_roster(conn, "_trabajo_ayudante")
     finally:
         conn.close()
 
@@ -7831,7 +8691,7 @@ def get_moldeo_ayudantes(user: dict = Depends(_get_auth_user)):
 # Mismo mecanismo exacto que ayudante (arriba) -- N a N, mismo patron de
 # endpoints -- pero a diferencia de ayudante, estos SI cuentan para
 # productividad: cada responsable de moldeo carga su propia cantidad de cajas
-# ese dia (ver _MOLDEO_KG_CTE / get_moldeo_productividad, que ya agrupan por
+# ese dia (ver _cargar_datos_productividad / get_moldeo_productividad, que ya agrupan por
 # operario_id sin asumir una sola fila por OT). A diferencia de ayudante,
 # ESTE rol si hereda por cadena de origen (ver _moldeo_heredar_responsables_
 # si_corresponde) -- una OT reemplazo arranca con los mismos responsables que
@@ -7842,18 +8702,11 @@ def get_moldeo_ayudantes(user: dict = Depends(_get_auth_user)):
 def get_trabajo_responsables_moldeo(trabajo_id: int, user: dict = Depends(_get_auth_user)):
     conn = get_db()
     try:
-        t = conn.execute("SELECT origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
+        t = _access_first("SELECT origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
         if t:
-            _moldeo_heredar_responsables_si_corresponde(conn, trabajo_id, t["origen"], "_trabajo_responsable_moldeo")
+            _moldeo_heredar_responsables_si_corresponde(conn, {trabajo_id: t["origen"]}, "_trabajo_responsable_moldeo")
             conn.commit()
-        rows = conn.execute(
-            "SELECT rm.operario_id, v.apellidoynombre AS operario_nombre "
-            "FROM _trabajo_responsable_moldeo rm "
-            "LEFT JOIN _v_responsables v ON v.codigoresponsable = rm.operario_id "
-            "WHERE rm.trabajo_id = ? ORDER BY rm.asignado_en",
-            (trabajo_id,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _moldeo_roster(conn, "_trabajo_responsable_moldeo", trabajo_id)
     finally:
         conn.close()
 
@@ -7867,26 +8720,32 @@ async def post_trabajo_responsable_moldeo(trabajo_id: int, req: Request, user: d
     body = await req.json()
     conn = get_db()
     try:
-        t = conn.execute("SELECT estadotrabajo, origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
+        t = _access_first("SELECT estadotrabajo, origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
         if not t:
             raise HTTPException(404, f"OT {trabajo_id} no encontrada")
-        if (t["estadotrabajo"] or "").upper() not in ("P", "I"):
-            raise HTTPException(400, "Solo se pueden agregar responsables de moldeo a una OT en estado Inicial o Programado")
+        # 'O' (Impreso) y 'C' (Confirmado) se suman a Inicial/Programado: son
+        # los reemplazos para moldear que Access genera naciendo directo en
+        # 'O' o en 'C' (nunca pasan por 'I'), y Cargar moldeo ya los muestra --
+        # sin esto, "Guardar" fallaba porque no se les podía asignar
+        # responsable (ver estado=O/estado=C en _moldeoTraerRosterOTs, frontend).
+        if (t["estadotrabajo"] or "").upper() not in ("P", "I", "O", "C"):
+            raise HTTPException(400, "Solo se pueden agregar responsables de moldeo a una OT en estado Inicial, Programado, Impreso o Confirmado")
 
         try:
             operario_id = int(body.get("operario_id"))
         except (TypeError, ValueError):
             raise HTTPException(400, "operario inválido")
-        if not conn.execute("SELECT 1 FROM _v_responsables WHERE codigoresponsable=?", (operario_id,)).fetchone():
+        if not _responsable_existe(conn, operario_id):
             raise HTTPException(404, f"Operario {operario_id} no encontrado")
 
-        _moldeo_heredar_responsables_si_corresponde(conn, trabajo_id, t["origen"], "_trabajo_responsable_moldeo")
+        _moldeo_heredar_responsables_si_corresponde(conn, {trabajo_id: t["origen"]}, "_trabajo_responsable_moldeo")
         conn.execute(
             "INSERT OR IGNORE INTO _trabajo_responsable_moldeo (trabajo_id, operario_id, asignado_en) VALUES (?,?,?)",
             (trabajo_id, operario_id, datetime.now().isoformat())
         )
+        rows = _moldeo_roster(conn, "_trabajo_responsable_moldeo", trabajo_id)
         conn.commit()
-        return get_trabajo_responsables_moldeo(trabajo_id, user)
+        return rows
     finally:
         conn.close()
 
@@ -7914,19 +8773,14 @@ def get_moldeo_responsables_moldeo(user: dict = Depends(_get_auth_user)):
     moldeo al abrir, asi que corre en cada apertura de la pantalla."""
     conn = get_db()
     try:
-        activas = conn.execute(
-            "SELECT iditemtrabajo, origen FROM Trabajos WHERE estadotrabajo IN ('P','I')"
-        ).fetchall()
-        for t in activas:
-            _moldeo_heredar_responsables_si_corresponde(conn, t["iditemtrabajo"], t["origen"], "_trabajo_responsable_moldeo")
+        activas = access_directo.ejecutar(
+            "SELECT iditemtrabajo, origen FROM Trabajos WHERE estadotrabajo IN ('P','I','O','C') AND origen IS NOT NULL"
+        )
+        _moldeo_heredar_responsables_si_corresponde(
+            conn, {t["iditemtrabajo"]: t["origen"] for t in activas}, "_trabajo_responsable_moldeo",
+        )
         conn.commit()
-        rows = conn.execute(
-            "SELECT rm.trabajo_id, rm.operario_id, v.apellidoynombre AS operario_nombre "
-            "FROM _trabajo_responsable_moldeo rm "
-            "LEFT JOIN _v_responsables v ON v.codigoresponsable = rm.operario_id "
-            "ORDER BY rm.trabajo_id, rm.asignado_en"
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _moldeo_roster(conn, "_trabajo_responsable_moldeo")
     finally:
         conn.close()
 
@@ -7945,18 +8799,11 @@ def get_moldeo_responsables_moldeo(user: dict = Depends(_get_auth_user)):
 def get_trabajo_responsables_noyos(trabajo_id: int, user: dict = Depends(_get_auth_user)):
     conn = get_db()
     try:
-        t = conn.execute("SELECT origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
+        t = _access_first("SELECT origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
         if t:
-            _moldeo_heredar_responsables_si_corresponde(conn, trabajo_id, t["origen"], "_trabajo_responsables_noyos")
+            _moldeo_heredar_responsables_si_corresponde(conn, {trabajo_id: t["origen"]}, "_trabajo_responsables_noyos")
             conn.commit()
-        rows = conn.execute(
-            "SELECT rn.operario_id, v.apellidoynombre AS operario_nombre "
-            "FROM _trabajo_responsables_noyos rn "
-            "LEFT JOIN _v_responsables v ON v.codigoresponsable = rn.operario_id "
-            "WHERE rn.trabajo_id = ? ORDER BY rn.asignado_en",
-            (trabajo_id,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _moldeo_roster(conn, "_trabajo_responsables_noyos", trabajo_id)
     finally:
         conn.close()
 
@@ -7970,26 +8817,29 @@ async def post_trabajo_responsable_noyos(trabajo_id: int, req: Request, user: di
     body = await req.json()
     conn = get_db()
     try:
-        t = conn.execute("SELECT estadotrabajo, origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
+        t = _access_first("SELECT estadotrabajo, origen FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
         if not t:
             raise HTTPException(404, f"OT {trabajo_id} no encontrada")
-        if (t["estadotrabajo"] or "").upper() not in ("P", "I"):
-            raise HTTPException(400, "Solo se pueden agregar responsables de noyos a una OT en estado Inicial o Programado")
+        # Mismo criterio que responsables_moldeo arriba: 'O' y 'C' son los
+        # reemplazos para moldear, activos igual que Inicial/Programado.
+        if (t["estadotrabajo"] or "").upper() not in ("P", "I", "O", "C"):
+            raise HTTPException(400, "Solo se pueden agregar responsables de noyos a una OT en estado Inicial, Programado, Impreso o Confirmado")
 
         try:
             operario_id = int(body.get("operario_id"))
         except (TypeError, ValueError):
             raise HTTPException(400, "operario inválido")
-        if not conn.execute("SELECT 1 FROM _v_responsables WHERE codigoresponsable=?", (operario_id,)).fetchone():
+        if not _responsable_existe(conn, operario_id):
             raise HTTPException(404, f"Operario {operario_id} no encontrado")
 
-        _moldeo_heredar_responsables_si_corresponde(conn, trabajo_id, t["origen"], "_trabajo_responsables_noyos")
+        _moldeo_heredar_responsables_si_corresponde(conn, {trabajo_id: t["origen"]}, "_trabajo_responsables_noyos")
         conn.execute(
             "INSERT OR IGNORE INTO _trabajo_responsables_noyos (trabajo_id, operario_id, asignado_en) VALUES (?,?,?)",
             (trabajo_id, operario_id, datetime.now().isoformat())
         )
+        rows = _moldeo_roster(conn, "_trabajo_responsables_noyos", trabajo_id)
         conn.commit()
-        return get_trabajo_responsables_noyos(trabajo_id, user)
+        return rows
     finally:
         conn.close()
 
@@ -8014,19 +8864,14 @@ def get_moldeo_responsables_noyos(user: dict = Depends(_get_auth_user)):
     mismo patron que /api/moldeo/responsables_moldeo (incluye la herencia)."""
     conn = get_db()
     try:
-        activas = conn.execute(
-            "SELECT iditemtrabajo, origen FROM Trabajos WHERE estadotrabajo IN ('P','I')"
-        ).fetchall()
-        for t in activas:
-            _moldeo_heredar_responsables_si_corresponde(conn, t["iditemtrabajo"], t["origen"], "_trabajo_responsables_noyos")
+        activas = access_directo.ejecutar(
+            "SELECT iditemtrabajo, origen FROM Trabajos WHERE estadotrabajo IN ('P','I','O','C') AND origen IS NOT NULL"
+        )
+        _moldeo_heredar_responsables_si_corresponde(
+            conn, {t["iditemtrabajo"]: t["origen"] for t in activas}, "_trabajo_responsables_noyos",
+        )
         conn.commit()
-        rows = conn.execute(
-            "SELECT rn.trabajo_id, rn.operario_id, v.apellidoynombre AS operario_nombre "
-            "FROM _trabajo_responsables_noyos rn "
-            "LEFT JOIN _v_responsables v ON v.codigoresponsable = rn.operario_id "
-            "ORDER BY rn.trabajo_id, rn.asignado_en"
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _moldeo_roster(conn, "_trabajo_responsables_noyos")
     finally:
         conn.close()
 
@@ -8041,46 +8886,95 @@ def get_moldeo_responsables_noyos(user: dict = Depends(_get_auth_user)):
 # resto de la app (get_personal) ya suma esta tabla por rango/mes, nunca por
 # día exacto, así que esto sigue el mismo criterio.
 
-def _moldeo_periodo_partes(periodo: str) -> tuple:
+def _moldeo_periodo_partes(periodo: str, anchor: Optional[str] = None) -> tuple:
+    """Devuelve (periodo_label, expr_agrupamiento, desde_sql, hasta_sql,
+    desde_date, hasta_date). desde_sql/hasta_sql son literales SQL ya
+    armados, listos para interpolar en el WHERE -- nunca parámetros, pero
+    tampoco texto sin validar: 'anchor' (cuando viene) ya pasó por
+    date.fromisoformat, que tira ValueError ante cualquier cosa que no sea
+    una fecha real, así que lo que llega a la f-string es inofensivo.
+    desde_date/hasta_date son los mismos límites como objetos date de
+    Python, para el relleno de días de 'diario' (ver más abajo) y para que
+    el endpoint devuelva el rango -- mensual/anual los dejan en None porque
+    siguen siendo una ventana móvil "hasta hoy" sin navegación, no hace
+    falta.
+
+    'diario' y 'semanal' SÍ navegan (pedido explícito): diario ancla a la
+    semana (lunes a domingo) de 'anchor' (hoy si no viene), semanal al mes
+    calendario de 'anchor' -- 'anchor' nunca afecta a mensual/anual.
+    """
+    ancla = date_cls.fromisoformat(anchor) if anchor else date_cls.today()
+    if periodo == "diario":
+        lunes = ancla - timedelta(days=ancla.weekday())
+        domingo = lunes + timedelta(days=6)
+        return ("diario", "strftime('%Y-%m-%d', fecha)",
+                f"date('{lunes.isoformat()}')", f"date('{domingo.isoformat()}')",
+                lunes, domingo)
     if periodo == "semanal":
-        return "semanal", "strftime('%Y-%W', fecha)", "date('now', '-84 days')"
+        primer_dia = ancla.replace(day=1)
+        if primer_dia.month == 12:
+            ultimo_dia = date_cls(primer_dia.year + 1, 1, 1) - timedelta(days=1)
+        else:
+            ultimo_dia = date_cls(primer_dia.year, primer_dia.month + 1, 1) - timedelta(days=1)
+        return ("semanal", "strftime('%Y-%W', fecha)",
+                f"date('{primer_dia.isoformat()}')", f"date('{ultimo_dia.isoformat()}')",
+                primer_dia, ultimo_dia)
     if periodo == "anual":
-        return "anual", "strftime('%Y', fecha)", "date('now', '-5 years')"
-    return "mensual", "strftime('%Y-%m', fecha)", "date('now', '-12 months')"
+        return "anual", "strftime('%Y', fecha)", "date('now', '-5 years')", None, None, None
+    return "mensual", "strftime('%Y-%m', fecha)", "date('now', '-12 months')", None, None, None
 
 
-# Kg moldeados: mismo criterio de peso que /api/dashboard/pendiente_fundir --
-# PesosDePiezas via el idpesopieza que trae la propia OT (el peso especifico que
-# Access asigno a esa orden), con AVG(pesopieza) por pieza (piezas_peso, de
-# _CTE_PIEZAS_PESO) como respaldo cuando la OT no tiene uno propio o la carga es
-# "sin OT". coefcompl corrige por pieza -- NO se aplica el sufijo (AD)/(TR): ese
-# marca piezas cuyo peso se divide en la factura para eludir la factura en blanco,
-# no piezas con mas metal fisico, asi que multiplicarlo infla el kg real (bug que
-# tambien tenia /api/dashboard/pendiente_fundir y los /api/analytics/*, corregido
-# en la misma sesion). Si no se puede resolver peso para una carga, esa carga no
-# aporta kg (no se estima ni se cuenta como 0) -- mismo tratamiento que
-# ots_sin_peso alla.
-_MOLDEO_KG_CTE = _CTE_PIEZAS_PESO + """
-    , moldeo_peso_base AS (
-        SELECT mm.id AS entrada_id,
-               CASE WHEN mm.grupo_id IS NOT NULL THEN mm.cantidad_piezas ELSE mm.cantidad_cajas END AS unidades,
-               COALESCE(np_ot.coefcompl, np_dir.coefcompl, 1) AS coefcompl,
-               CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END AS peso_efectivo
-        FROM _produccion_moldeo mm
-        LEFT JOIN Trabajos t             ON t.iditemtrabajo = mm.trabajo_id
-        LEFT JOIN ItemDetallePedido idp  ON t.iditempedido = idp.iditempedido
-        LEFT JOIN NombreDePiezas np_ot   ON idp.idpieza = np_ot.id
-        LEFT JOIN NombreDePiezas np_dir  ON np_dir.id = mm.pieza_id
-        LEFT JOIN PesosDePiezas pp       ON pp.códpieza = t.idpesopieza
-        LEFT JOIN piezas_peso pz         ON pz.pieza_id = COALESCE(np_ot.id, np_dir.id)
+def _cargar_datos_productividad(conn: sqlite3.Connection, filtro: str = "", params: tuple = ()) -> None:
+    """Enriquece las cargas propias de moldeo con pesos y referencias vigentes de Access."""
+    cargas = conn.execute(f"""
+        SELECT id, trabajo_id, pieza_id,
+               CASE WHEN grupo_id IS NOT NULL THEN cantidad_piezas ELSE cantidad_cajas END AS unidades
+        FROM _produccion_moldeo m {filtro}
+    """, params).fetchall()
+    trabajos, piezas = _moldeo_referencias_access(
+        {r["trabajo_id"] for r in cargas if r["trabajo_id"] is not None},
+        {r["pieza_id"] for r in cargas if r["pieza_id"] is not None},
     )
-    , moldeo_kg AS (
-        SELECT entrada_id,
-               ROUND(unidades * peso_efectivo * coefcompl, 2) AS kg
-        FROM moldeo_peso_base
-        WHERE peso_efectivo IS NOT NULL
-    )
-"""
+    pesos_ot = {
+        r["códpieza"]: r["pesopieza"]
+        for r in _consultar_ids_access("""
+            SELECT códpieza, pesopieza FROM PesosDePiezas
+            WHERE códpieza IN ({ids}) AND pesopieza > 0
+        """, {r["idpesopieza"] for r in trabajos.values() if r["idpesopieza"] is not None})
+    }
+    piezas_sin_peso = {
+        r["pieza_id"] for r in trabajos.values()
+        if r["pieza_id"] is not None and r["idpesopieza"] not in pesos_ot
+    } | piezas.keys()
+    pesos_promedio = {
+        r["pieza_id"]: r["peso_promedio"]
+        for r in _consultar_ids_access("""
+            SELECT nombredepiezasid_ AS pieza_id, Avg(pesopieza) AS peso_promedio
+            FROM PesosDePiezas WHERE nombredepiezasid_ IN ({ids}) AND pesopieza > 0
+            GROUP BY nombredepiezasid_
+        """, piezas_sin_peso)
+    }
+
+    conn.execute("""CREATE TEMP TABLE moldeo_kg (
+        entrada_id INTEGER PRIMARY KEY, kg REAL, nombrepieza TEXT, cliente_nombre TEXT
+    )""")
+    datos = []
+    for carga in cargas:
+        ot = trabajos.get(carga["trabajo_id"], {})
+        pieza = piezas.get(carga["pieza_id"], {})
+        pieza_id = ot.get("pieza_id")
+        if pieza_id is None:
+            pieza_id = pieza.get("id")
+        peso = pesos_ot.get(ot.get("idpesopieza")) or pesos_promedio.get(pieza_id)
+        coef = next((v for v in (ot.get("coefcompl"), pieza.get("coefcompl")) if v is not None), 1)
+        unidades = carga["unidades"]
+        kg = unidades * peso * coef if peso is not None and unidades is not None else None
+        nombre = ot.get("nombrepieza")
+        cliente = ot.get("cliente_nombre")
+        datos.append((carga["id"], kg,
+                      nombre if nombre is not None else pieza.get("nombrepieza"),
+                      cliente if cliente is not None else pieza.get("cliente_nombre")))
+    conn.executemany("INSERT INTO temp.moldeo_kg VALUES (?, Round(?, 2), ?, ?)", datos)
 
 
 # RRHH carga HorasPorFecha a mano y sin periodicidad fija -- puede haber
@@ -8112,7 +9006,13 @@ def _horno_kg_actual(conn: sqlite3.Connection) -> dict:
 
 
 @app.get("/api/horno/kg")
-def get_horno_kg(user: dict = Depends(_get_auth_user)):
+def get_horno_kg():
+    # Sin auth -- a diferencia del POST (que exige saber quién lo cambió),
+    # esto es solo una lectura, y kiosk.html (pantalla pública sin login)
+    # también la necesita: el ritmo de fundición del calendario de
+    # Pendiente de fundir usa este valor para el tamaño de campaña
+    # (_pendFundirCampanaKg en pend_fundir.js), y tiene que coincidir con
+    # el de la pestaña de Trabajos.
     conn = get_db()
     try:
         return _horno_kg_actual(conn)
@@ -8143,34 +9043,390 @@ async def post_horno_kg(req: Request, user: dict = Depends(_get_auth_user)):
         conn.close()
 
 
-@app.get("/api/horas/ultima_carga")
-def get_horas_ultima_carga(user: dict = Depends(_get_auth_user)):
+# Capacidad semanal del "plan semanal" del calendario de Pendiente de fundir
+# (ver _pendFundirPlanSemanalHasta/_pendFundirCalAgruparAnual en pend_fundir.js):
+# cuántos días por semana están realmente dedicados a fundir -- 1 campaña
+# cuesta 2 días de taller (preparar + fundir, sin solapar, _PEND_FUNDIR_DIAS_POR_CAMPANA),
+# así que esto determina cuántas fundiciones entran por semana antes de que
+# el resto se corra a la semana siguiente. Mismo patrón que _horno_kg (historial
+# append-only, el vigente es el último, arranca en un valor por defecto hasta
+# que alguien lo guarda).
+_DIAS_FUNDICION_SEMANA_DEFECTO = 5.0
+
+
+def _dias_fundicion_semana_actual(conn: sqlite3.Connection) -> dict:
+    r = conn.execute(
+        "SELECT dias, cambiado_por_legajo, cambiado_por_nombre, fecha, cambiado_en "
+        "FROM _dias_fundicion_semana ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not r:
+        return {"dias": _DIAS_FUNDICION_SEMANA_DEFECTO, "por_defecto": True, "cambiado_por_legajo": None,
+                "cambiado_por_nombre": None, "fecha": None, "cambiado_en": None}
+    d = dict(r)
+    d["por_defecto"] = False
+    return d
+
+
+@app.get("/api/fundicion/dias_semana")
+def get_dias_fundicion_semana():
+    # Sin auth, mismo motivo que GET /api/horno/kg -- kiosk.html también lo
+    # necesita para que el plan semanal dé el mismo resultado ahí que en la
+    # pestaña de Trabajos.
     conn = get_db()
     try:
-        row = conn.execute("SELECT MAX(fecha) as f FROM HorasPorFecha").fetchone()
-        ultima = row["f"]
-        dias = None
-        if ultima:
-            dias = (datetime.now() - datetime.strptime(ultima[:10], "%Y-%m-%d")).days
-        return {"ultima_fecha": ultima[:10] if ultima else None, "dias": dias}
+        return _dias_fundicion_semana_actual(conn)
     finally:
         conn.close()
+
+
+@app.post("/api/fundicion/dias_semana")
+async def post_dias_fundicion_semana(req: Request, user: dict = Depends(_get_auth_user)):
+    import math
+    body = await req.json()
+    try:
+        dias = float(body.get("dias"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "días inválidos")
+    if not math.isfinite(dias) or dias <= 0 or dias > 7:
+        raise HTTPException(400, "Los días de fundición por semana tienen que estar entre 0 y 7")
+    ahora = datetime.now()
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO _dias_fundicion_semana (dias, cambiado_por_legajo, cambiado_por_nombre, fecha, cambiado_en) VALUES (?,?,?,?,?)",
+            (round(dias, 2), user["legajo"], user["nombre"], ahora.strftime("%Y-%m-%d"), ahora.isoformat())
+        )
+        conn.commit()
+        return _dias_fundicion_semana_actual(conn)
+    finally:
+        conn.close()
+
+
+# ── Feriados (Argentina) ────────────────────────────────────────────────────
+# api.argentinadatos.com es pública, sin API key, mantenida por la comunidad
+# a partir de los decretos oficiales -- a diferencia de calcular "puente" con
+# una regla propia (cualquier día hábil entre un feriado y un fin de semana),
+# el gobierno los decreta puntualmente año a año (a veces hay, a veces no),
+# así que solo una fuente externa actualizada puede tenerlos bien.
+_FERIADOS_API = "https://api.argentinadatos.com/v1/feriados/{año}"
+
+def _feriados_asegurar_año(conn: sqlite3.Connection, año: int) -> None:
+    """Descarga y cachea los feriados de `año` si todavía no están. No se
+    reintenta dentro del mismo request si la API no responde -- devuelve
+    silenciosamente y el llamador sigue con lo que haya en caché (puede ser
+    nada, para un año no consultado todavía): un feriado mal clasificado hoy
+    no debería tirar abajo el cálculo de ritmo ni el calendario."""
+    ya = conn.execute(
+        "SELECT 1 FROM _feriados_ar WHERE fecha LIKE ? LIMIT 1", (f"{año}-%",)
+    ).fetchone()
+    if ya:
+        return
+    try:
+        # Sin User-Agent, api.argentinadatos.com devuelve 403 (bloquea el
+        # default de urllib, "Python-urllib/x.y") -- se identifica la app,
+        # no se simula un navegador.
+        req = urllib.request.Request(
+            _FERIADOS_API.format(año=año),
+            headers={"User-Agent": "GNC-API-FundicionRomero/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ahora = datetime.now().isoformat()
+        for f in data:
+            conn.execute(
+                "INSERT OR REPLACE INTO _feriados_ar (fecha, tipo, nombre, actualizado_en) VALUES (?,?,?,?)",
+                (f["fecha"], f["tipo"], f.get("nombre"), ahora),
+            )
+        conn.commit()
+    except Exception as e:
+        log.warning("No se pudieron descargar los feriados %s: %s", año, e)
+
+
+_DIA_SEMANA_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+
+def _dias_clasificar(conn: sqlite3.Connection, desde: date_cls, hasta: date_cls) -> dict:
+    """{fecha_iso: {tipo: 'habil'|'finde'|'feriado'|'puente', nombre}} para
+    cada día del rango (inclusive). 'puente' son los días no laborables
+    "turísticos" decretados -- no cuentan como hábiles, pero tampoco son un
+    feriado real. 'nombre' es el motivo del feriado/puente tal como lo da la
+    API, o el día de la semana para un fin de semana; null si es hábil."""
+    for año in range(desde.year, hasta.year + 1):
+        _feriados_asegurar_año(conn, año)
+    filas = conn.execute(
+        "SELECT fecha, tipo, nombre FROM _feriados_ar WHERE fecha BETWEEN ? AND ?",
+        (desde.isoformat(), hasta.isoformat()),
+    ).fetchall()
+    feriados = {f["fecha"]: (f["tipo"], f["nombre"]) for f in filas}
+    out = {}
+    d = desde
+    while d <= hasta:
+        iso = d.isoformat()
+        info = feriados.get(iso)
+        if info and info[0] == "puente":
+            out[iso] = {"tipo": "puente", "nombre": info[1]}
+        elif info:
+            out[iso] = {"tipo": "feriado", "nombre": info[1]}
+        elif d.weekday() >= 5:  # 5=sábado, 6=domingo
+            out[iso] = {"tipo": "finde", "nombre": _DIA_SEMANA_ES[d.weekday()]}
+        else:
+            out[iso] = {"tipo": "habil", "nombre": None}
+        d += timedelta(days=1)
+    return out
+
+
+@app.get("/api/calendario/dias")
+def calendario_dias(desde: str = Query(...), hasta: str = Query(...)):
+    """{fecha: {tipo, nombre}} para pintar el modo calendario de Pendiente
+    de fundir (fin de semana/feriado en rojo, puente en amarillo, con el
+    motivo como explicación) y para que el cálculo de "ritmo de fundición"
+    cuente días hábiles reales en vez de asumir que todos los días de la
+    semana se puede fundir."""
+    try:
+        d1 = date_cls.fromisoformat(desde)
+        d2 = date_cls.fromisoformat(hasta)
+    except ValueError:
+        raise HTTPException(400, "Fechas inválidas (formato YYYY-MM-DD)")
+    if d2 < d1 or (d2 - d1).days > 400:
+        raise HTTPException(400, "Rango de fechas inválido (máximo 400 días)")
+    conn = get_db()
+    try:
+        return _dias_clasificar(conn, d1, d2)
+    finally:
+        conn.close()
+
+
+# ── Ajuste de Composición: última colada real, sugerencia de próxima ──────
+# Lee el historial real de coladas de la otra app ("Ajuste de Composición",
+# ajuste.fundicionjoseromero.com, puerto local 50506) para saber qué días se
+# fundió de verdad -- el registro real del horno, no inferido de si una OT
+# quedó en estado F en Access -- y sugerir el próximo día de preparación +
+# día de colada (1 + 1 día, mismo ciclo que _PEND_FUNDIR_DIAS_POR_CAMPANA en
+# el frontend). Credenciales en _secrets.json (nunca al repo, ver .gitignore).
+_AJUSTE_BASE = "http://127.0.0.1:50506"
+_ajuste_token_cache: dict = {"token": None, "obtenido_en": None}
+
+
+def _ajuste_credenciales() -> Optional[dict]:
+    ruta = ROOT / "_secrets.json"
+    if not ruta.exists():
+        return None
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("ajuste_usuario") and data.get("ajuste_password"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _ajuste_login() -> Optional[str]:
+    creds = _ajuste_credenciales()
+    if not creds:
+        return None
+    try:
+        body = json.dumps({"usuario": creds["ajuste_usuario"], "password": creds["ajuste_password"]}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{_AJUSTE_BASE}/api/auth/login", data=body, method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": "GNC-API-FundicionRomero/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        token = data.get("token")
+        if token:
+            _ajuste_token_cache["token"] = token
+            _ajuste_token_cache["obtenido_en"] = datetime.now()
+        return token
+    except Exception as e:
+        log.warning("No se pudo loguear contra Ajuste: %s", e)
+        return None
+
+
+def _ajuste_token() -> Optional[str]:
+    """Reusa el token mientras tenga menos de 11hs (vence a las 12, según
+    HORAS_SESION de esa app) -- si no, loguea de nuevo."""
+    tok = _ajuste_token_cache.get("token")
+    obtenido = _ajuste_token_cache.get("obtenido_en")
+    if tok and obtenido and (datetime.now() - obtenido).total_seconds() < 11 * 3600:
+        return tok
+    return _ajuste_login()
+
+
+def _ajuste_get(path: str, reintentar: bool = True):
+    token = _ajuste_token()
+    if not token:
+        return None
+    try:
+        req = urllib.request.Request(
+            f"{_AJUSTE_BASE}{path}",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": "GNC-API-FundicionRomero/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403) and reintentar:
+            # Token vencido/inválido -- loguear de nuevo una vez.
+            _ajuste_token_cache["token"] = None
+            return _ajuste_get(path, reintentar=False)
+        log.warning("Ajuste respondió %s en %s", e.code, path)
+        return None
+    except Exception as e:
+        log.warning("No se pudo leer Ajuste (%s): %s", path, e)
+        return None
+
+
+def _ajuste_ultima_colada() -> Optional[dict]:
+    data = _ajuste_get("/api/historicos/sessions")
+    if not data:
+        return None
+    sessions = data.get("sessions") if isinstance(data, dict) else data
+    if not sessions:
+        return None
+    # El calendario atribuye cada colada al día en que empezó.
+    return max(sessions, key=lambda s: s.get("started_at") or s.get("ended_at") or "")
+
+
+def _proximo_habil_py(dias_clasificados: dict, fecha: date_cls) -> date_cls:
+    """Mismo criterio que _pendFundirProximoHabil en el frontend, pero para
+    un solo día ya conocido (no corre lo vencido -- acá no aplica, el
+    anchor ya se clampea a hoy antes de llamar a esto)."""
+    f = fecha
+    for _ in range(14):
+        info = dias_clasificados.get(f.isoformat())
+        if info is None or info["tipo"] == "habil":
+            return f
+        f += timedelta(days=1)
+    return f
+
+
+@app.get("/api/fundicion/proxima_colada_sugerida")
+def get_proxima_colada_sugerida():
+    """Según el historial REAL de coladas de Ajuste de Composición: cuándo
+    fue la última, y día de preparación + día de colada sugeridos para la
+    próxima. Si ya empezó una colada real hoy, recomienda otro grupo hoy
+    sin agregar un día de preparación. Si la última colada
+    quedó atrás en el tiempo (no se fundió en varios días), la sugerencia
+    arranca desde hoy, no desde esa fecha vieja -- no tiene sentido
+    proponer "preparación" en el pasado. Sin credenciales/sin poder
+    contactar a Ajuste, devuelve todo en null -- nunca rompe el calendario
+    por esto, es un dato adicional, no uno crítico."""
+    ultima = _ajuste_ultima_colada()
+    hoy = date_cls.today()
+    if not ultima:
+        return {"ultima_colada": None, "dia_preparacion": None, "dia_colada_sugerido": None}
+
+    fecha_inicio = (ultima.get("started_at") or "")[:10]
+    if fecha_inicio == hoy.isoformat():
+        dia_prep = None
+        dia_colada = hoy
+    else:
+        conn = get_db()
+        try:
+            dias_clasificados = _dias_clasificar(conn, hoy, hoy + timedelta(days=21))
+        finally:
+            conn.close()
+
+        fecha_ultima_str = (ultima.get("ended_at") or ultima.get("started_at") or "")[:10]
+        try:
+            fecha_ultima = date_cls.fromisoformat(fecha_ultima_str)
+        except ValueError:
+            fecha_ultima = hoy
+
+        cursor = max(fecha_ultima + timedelta(days=1), hoy)
+        dia_prep = _proximo_habil_py(dias_clasificados, cursor)
+        dia_colada = _proximo_habil_py(dias_clasificados, dia_prep + timedelta(days=1))
+
+    return {
+        "ultima_colada": {
+            "colada": ultima.get("colada"),
+            "started_at": ultima.get("started_at"),
+            "ended_at": ultima.get("ended_at"),
+        },
+        "dia_preparacion": dia_prep.isoformat() if dia_prep else None,
+        "dia_colada_sugerido": dia_colada.isoformat(),
+    }
+
+
+@app.get("/api/fundicion/coladas_reales")
+def get_coladas_reales(desde: str = Query(...), hasta: str = Query(...)):
+    """Qué días tuvieron colada real (según Ajuste de Composición) dentro
+    del rango -- para pintarlo en el calendario de Pendiente de fundir,
+    separado de "Fundido" (que sale del estado de la OT en Access).
+    {fecha: [{colada, started_at, ended_at}, ...]} -- puede haber más de
+    una colada el mismo día. Una colada que cruza medianoche cuenta para
+    el día de su started_at (cuándo arrancó, no cuándo terminó)."""
+    try:
+        d1 = date_cls.fromisoformat(desde)
+        d2 = date_cls.fromisoformat(hasta)
+    except ValueError:
+        raise HTTPException(400, "Fechas inválidas (formato YYYY-MM-DD)")
+    if d2 < d1 or (d2 - d1).days > 400:
+        raise HTTPException(400, "Rango de fechas inválido (máximo 400 días)")
+    data = _ajuste_get("/api/historicos/sessions")
+    sessions = (data.get("sessions") if isinstance(data, dict) else data) or []
+    por_fecha: dict = {}
+    for s in sessions:
+        inicio = (s.get("started_at") or "")[:10]
+        if not inicio:
+            continue
+        try:
+            fecha = date_cls.fromisoformat(inicio)
+        except ValueError:
+            continue
+        if not (d1 <= fecha <= d2):
+            continue
+        por_fecha.setdefault(inicio, []).append({
+            "colada": s.get("colada"), "started_at": s.get("started_at"), "ended_at": s.get("ended_at"),
+        })
+    return por_fecha
+
+
+@app.get("/api/horas/ultima_carga")
+def get_horas_ultima_carga(user: dict = Depends(_get_auth_user)):
+    """Access directo (Fase 1: puro_access simple)."""
+    rows = access_directo.ejecutar("SELECT MAX(fecha) as f FROM HorasPorFecha")
+    ultima = rows[0]["f"] if rows else None
+    dias = None
+    if ultima:
+        dias = (datetime.now() - datetime.strptime(ultima[:10], "%Y-%m-%d")).days
+    return {"ultima_fecha": ultima[:10] if ultima else None, "dias": dias}
 
 
 @app.get("/api/moldeo/productividad")
 def get_moldeo_productividad(user: dict = Depends(_get_auth_user)):
     conn = get_db()
     try:
+        _cargar_responsables_access(conn)
+        _cargar_datos_productividad(conn)
         operarios = conn.execute("SELECT DISTINCT operario_id FROM _produccion_moldeo").fetchall()
+        fechas = conn.execute("""
+            SELECT DISTINCT operario_id, substr(fecha, 1, 7) AS mes
+            FROM _produccion_moldeo WHERE strftime('%Y-%m', fecha) IS NOT NULL
+        """).fetchall()
+        horas_por_operario: dict[int, float] = {}
+        if fechas:
+            meses_con_carga = {(r["operario_id"], r["mes"]) for r in fechas}
+            meses = sorted({r["mes"] for r in fechas})
+            siguiente_mes = date_cls.fromisoformat(meses[-1] + "-01") + timedelta(days=32)
+            horas_rows = access_directo.ejecutar("""
+                SELECT códigoresponsable AS id, Format(fecha, 'yyyy-mm') AS mes, Sum(horastrabajadas) AS horas
+                FROM HorasPorFecha
+                WHERE horastrabajadas > 0 AND fecha >= CDate(?) AND fecha < CDate(?)
+                GROUP BY códigoresponsable, Format(fecha, 'yyyy-mm')
+            """, [meses[0] + "-01", siguiente_mes.replace(day=1).isoformat()])
+            for r in horas_rows:
+                op_id = r["id"]
+                if (op_id, r["mes"]) in meses_con_carga:
+                    horas_por_operario[op_id] = horas_por_operario.get(op_id, 0) + r["horas"]
         result = []
         for row in operarios:
             op_id = row["operario_id"]
             nombre_row = conn.execute(
-                "SELECT apellidoynombre FROM _v_responsables WHERE codigoresponsable=?", (op_id,)
+                "SELECT apellidoynombre FROM temp._v_responsables WHERE codigoresponsable=?", (op_id,)
             ).fetchone()
             nombre = nombre_row["apellidoynombre"] if nombre_row else f"#{op_id}"
 
-            totales = conn.execute(_MOLDEO_KG_CTE + f"""
+            totales = conn.execute(f"""
                 SELECT COALESCE(SUM(m.cantidad_cajas), 0) as total,
                        COALESCE(SUM(CASE WHEN strftime('%Y-%m', m.fecha) = strftime('%Y-%m', 'now')
                                           THEN m.cantidad_cajas END), 0) as mes,
@@ -8188,27 +9444,11 @@ def get_moldeo_productividad(user: dict = Depends(_get_auth_user)):
                                                 THEN mk.kg END), 0), 1) as kg_anio,
                        SUM(CASE WHEN mk.kg IS NULL THEN 1 ELSE 0 END) as sin_peso
                 FROM _produccion_moldeo m
-                LEFT JOIN moldeo_kg mk ON mk.entrada_id = m.id
+                LEFT JOIN temp.moldeo_kg mk ON mk.entrada_id = m.id
                 WHERE m.operario_id = ?
             """, (op_id,)).fetchone()
 
-            # Productividad historica: horas de los MESES (no dias) que tienen
-            # al menos una carga -- evita arrastrar años de horas previas a
-            # que existiera esta funcionalidad, pero sin la fragilidad del
-            # cruce por dia exacto.
-            meses = sorted({r["fecha"][:7] for r in conn.execute(
-                "SELECT DISTINCT fecha FROM _produccion_moldeo WHERE operario_id=?", (op_id,)
-            ).fetchall()})
-            horas = 0.0
-            if meses:
-                ph = ",".join("?" * len(meses))
-                horas_row = conn.execute(
-                    f'SELECT COALESCE(SUM(horastrabajadas),0) as h FROM HorasPorFecha '
-                    f'WHERE "códigoresponsable" = ? AND horastrabajadas > 0 AND substr(fecha,1,7) IN ({ph})',
-                    [op_id] + meses
-                ).fetchone()
-                horas = horas_row["h"] or 0.0
-
+            horas = horas_por_operario.get(op_id, 0)
             result.append({
                 "operario_id": op_id,
                 "operario_nombre": nombre,
@@ -8236,27 +9476,89 @@ def get_moldeo_productividad(user: dict = Depends(_get_auth_user)):
 def get_moldeo_productividad_operario(
     operario_id: int,
     periodo: str = Query("mensual"),
+    anchor: Optional[str] = Query(default=None),
     user: dict = Depends(_get_auth_user),
 ):
-    periodo, expr, desde = _moldeo_periodo_partes(periodo)
+    try:
+        periodo, expr, desde, hasta, desde_date, hasta_date = _moldeo_periodo_partes(periodo, anchor)
+    except ValueError:
+        raise HTTPException(400, "Fecha de referencia inválida (anchor debe ser AAAA-MM-DD)")
+    # hasta=None (mensual/anual, ventana móvil sin navegación) -- diario/
+    # semanal sí lo usan para acotar a una semana/mes puntual.
+    filtro_m    = f" AND m.fecha >= {desde}"  + (f" AND m.fecha <= {hasta}"  if hasta else "")
     conn = get_db()
     try:
-        cajas_rows = conn.execute(_MOLDEO_KG_CTE + f"""
+        _cargar_datos_productividad(conn, f"WHERE m.operario_id = ?{filtro_m}", (operario_id,))
+        cajas_rows = conn.execute(f"""
             SELECT {expr} as periodo, SUM(m.cantidad_cajas) as cajas,
                    SUM(m.cajas_sin_cerrar) as cajas_sin_cerrar,
+                   SUM(m.cantidad_noyos) as noyos,
                    ROUND(SUM(mk.kg), 1) as kg
             FROM _produccion_moldeo m
-            LEFT JOIN moldeo_kg mk ON mk.entrada_id = m.id
-            WHERE m.operario_id = ? AND m.fecha >= {desde}
+            LEFT JOIN temp.moldeo_kg mk ON mk.entrada_id = m.id
+            WHERE m.operario_id = ?{filtro_m}
             GROUP BY periodo ORDER BY periodo
         """, (operario_id,)).fetchall()
-        horas_rows = conn.execute(f"""
-            SELECT {expr} as periodo, SUM(horastrabajadas) as horas
+        inicio = conn.execute(f"SELECT {desde}").fetchone()[0]
+        params_horas: list = [operario_id, inicio]
+        filtro_hasta = ""
+        if hasta_date:
+            filtro_hasta = "AND fecha < CDate(?)"
+            params_horas.append((hasta_date + timedelta(days=1)).isoformat())
+        horas_rows = access_directo.ejecutar(f"""
+            SELECT Format(fecha, 'yyyy-mm-dd') AS dia, Sum(horastrabajadas) AS horas
             FROM HorasPorFecha
-            WHERE "códigoresponsable" = ? AND horastrabajadas > 0 AND fecha >= {desde}
-            GROUP BY periodo
+            WHERE códigoresponsable = ? AND horastrabajadas > 0 AND fecha >= CDate(?) {filtro_hasta}
+            GROUP BY Format(fecha, 'yyyy-mm-dd')
+        """, params_horas)
+        horas_map: dict[str, float] = {}
+        for r in horas_rows:
+            # Usa los mismos períodos que las cargas, incluida la semana 00.
+            periodo_horas = conn.execute(
+                "SELECT " + expr.replace("fecha", "?"), (r["dia"],)
+            ).fetchone()[0]
+            horas_map[periodo_horas] = horas_map.get(periodo_horas, 0) + r["horas"]
+
+        # Detalle por OT dentro de cada periodo -- mismo agrupamiento de arriba
+        # pero sumando tambien por trabajo_id, para el drill-down del grafico
+        # de "Trabajos realizados" (que OT aportaron a cada segmento apilado
+        # de cada barra: cajas / noyos / cajas sin cerrar). trabajo_id NULL =
+        # moldeo sin OT (directo a stock) -- se mantiene en la lista en vez de
+        # descartarse; el frontend lo rotula "Sin OT (stock)".
+        # Pieza/cliente resueltos con el mismo COALESCE vía-OT-o-directo que
+        # ya usa _MOLDEO_SELECT (nunca se repite esa lógica a mano) -- y se
+        # agrupa TAMBIÉN por pieza_id, no solo trabajo_id: una carga nunca
+        # tiene las dos a la vez (ver el comentario de _MOLDEO_SELECT), así
+        # que para una OT real no cambia nada (pieza_id siempre NULL ahí),
+        # pero evita mezclar piezas distintas de moldeo "sin OT" bajo un
+        # mismo trabajo_id=NULL.
+        detalle_rows = conn.execute(f"""
+            SELECT {expr} as periodo, m.trabajo_id,
+                   SUM(m.cantidad_cajas) as cajas,
+                   SUM(m.cantidad_noyos) as noyos,
+                   SUM(m.cajas_sin_cerrar) as cajas_sin_cerrar,
+                   SUM(m.cantidad_piezas) as piezas,
+                   mk.nombrepieza, mk.cliente_nombre
+            FROM _produccion_moldeo m
+            LEFT JOIN temp.moldeo_kg mk ON mk.entrada_id = m.id
+            WHERE m.operario_id = ?{filtro_m}
+            GROUP BY periodo, m.trabajo_id, m.pieza_id ORDER BY periodo
         """, (operario_id,)).fetchall()
-        horas_map = {r["periodo"]: (r["horas"] or 0) for r in horas_rows}
+        detalle_map = {}
+        for r in detalle_rows:
+            detalle_map.setdefault(r["periodo"], []).append({
+                "trabajo_id": r["trabajo_id"],
+                "cajas": r["cajas"] or 0,
+                "noyos": r["noyos"] or 0,
+                "cajas_sin_cerrar": r["cajas_sin_cerrar"] or 0,
+                # piezas de un conjunto (caja compartida, ver _moldeo_validar_body):
+                # cuántas de ESTA pieza entraron en la caja que cargó otra OT del
+                # mismo conjunto (la que tiene cajas/noyos > 0 acá al lado) -- no
+                # se suma a cajas, son unidades distintas.
+                "piezas": r["piezas"] or 0,
+                "nombrepieza": r["nombrepieza"],
+                "cliente_nombre": r["cliente_nombre"],
+            })
 
         buckets = []
         for r in cajas_rows:
@@ -8267,12 +9569,40 @@ def get_moldeo_productividad_operario(
                 "periodo": r["periodo"],
                 "cajas": cajas,
                 "cajas_sin_cerrar": r["cajas_sin_cerrar"] or 0,
+                "noyos": r["noyos"] or 0,
                 "kg": kg,
                 "horas": horas,
                 "productividad": round(cajas / horas, 2) if horas else None,
                 "productividad_kg": round(kg / horas, 2) if horas and kg else None,
+                "detalle": detalle_map.get(r["periodo"], []),
             })
-        return {"periodo": periodo, "buckets": buckets}
+
+        # "diario": lunes a viernes aparecen SIEMPRE (en cero si no hubo
+        # carga, para que se note "no trabajó" en vez de faltar la columna
+        # entera) -- sábado y domingo SOLO si tienen alguna carga real
+        # (pedido explícito). cajas_rows ya viene agrupado por fecha exacta,
+        # así que un día sin ninguna fila simplemente no aparece ahí --
+        # alcanza con rellenar lunes..viernes y, para sábado/domingo, no
+        # agregar nada si no estaban.
+        if periodo == "diario" and desde_date:
+            por_fecha = {b["periodo"]: b for b in buckets}
+            rellenado = []
+            for i in range(7):
+                etiqueta = (desde_date + timedelta(days=i)).isoformat()
+                if etiqueta in por_fecha:
+                    rellenado.append(por_fecha[etiqueta])
+                elif i < 5:
+                    rellenado.append({
+                        "periodo": etiqueta, "cajas": 0, "cajas_sin_cerrar": 0, "noyos": 0,
+                        "kg": 0, "horas": 0, "productividad": None, "productividad_kg": None,
+                        "detalle": [],
+                    })
+            buckets = rellenado
+
+        rango = None
+        if desde_date and hasta_date:
+            rango = {"desde": desde_date.isoformat(), "hasta": hasta_date.isoformat()}
+        return {"periodo": periodo, "buckets": buckets, "rango": rango}
     finally:
         conn.close()
 
@@ -8293,16 +9623,36 @@ def get_moldeo_productividad_operario(
 # memoria solo para decidir si se van. Filas con estado_al_ocultar NULL
 # (ocultadas antes de que existiera esta columna) no se tocan.
 def _trabajo_oculto_purgar_cambiados(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        DELETE FROM _trabajo_oculto
-        WHERE trabajo_id IN (
-            SELECT o.trabajo_id FROM _trabajo_oculto o
-            JOIN Trabajos t ON t.iditemtrabajo = o.trabajo_id
-            WHERE o.estado_al_ocultar IS NOT NULL
-              AND t.estadotrabajo != o.estado_al_ocultar
+    # Access directo: el estado real para decidir el purgado tiene que venir de
+    # Access en vivo, no del espejo SQLite -- dashboard_pendiente_fundir* ya lee
+    # las OT de Access directo, así que comparar contra el espejo acá reintroduciría
+    # la misma mirada vieja que la conversión de esos endpoints buscó sacarse de
+    # encima. _trabajo_oculto es chica (un puñado de filas), así que se resuelve
+    # con un solo IN de ids, igual criterio que _ocultos_condicion_access.
+    pendientes = conn.execute(
+        "SELECT trabajo_id, estado_al_ocultar FROM _trabajo_oculto WHERE estado_al_ocultar IS NOT NULL"
+    ).fetchall()
+    if not pendientes:
+        return
+    ids = [int(r["trabajo_id"]) for r in pendientes]
+    estados_reales = {
+        r["iditemtrabajo"]: r["estadotrabajo"]
+        for r in access_directo.ejecutar(
+            f"SELECT iditemtrabajo, estadotrabajo FROM Trabajos WHERE iditemtrabajo IN ({','.join(str(i) for i in ids)})"
         )
-    """)
-    conn.commit()
+    }
+    # Igual que el INNER JOIN de antes: si el id ya no existe en Trabajos no se
+    # toca (se sigue viendo en "Ver OT ocultas" con sus campos en None, ver
+    # get_trabajos_ocultos) en vez de purgarse por "no encontrado".
+    cambiados = [
+        r["trabajo_id"] for r in pendientes
+        if r["trabajo_id"] in estados_reales and estados_reales[r["trabajo_id"]] != r["estado_al_ocultar"]
+    ]
+    if cambiados:
+        conn.execute(
+            f"DELETE FROM _trabajo_oculto WHERE trabajo_id IN ({','.join(str(int(i)) for i in cambiados)})"
+        )
+        conn.commit()
 
 
 # Suma cantidadproducida de toda la cadena de origen de una OT (ella misma +
@@ -8371,8 +9721,11 @@ def post_trabajo_oculto(trabajo_id: int, user: dict = Depends(_get_auth_user)):
         t = conn.execute("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
         if not t:
             raise HTTPException(404, f"OT {trabajo_id} no encontrada")
-        if (t["estadotrabajo"] or "").upper() not in ("P", "I"):
-            raise HTTPException(400, "Solo se pueden ocultar OT en estado Inicial o Programado")
+        # Mismo criterio que responsables_moldeo/ayudantes: 'O' (Impreso) y
+        # 'C' (Confirmado) son los reemplazos para moldear, visibles y
+        # accionables en Cargar moldeo igual que Inicial/Programado.
+        if (t["estadotrabajo"] or "").upper() not in ("P", "I", "O", "C"):
+            raise HTTPException(400, "Solo se pueden ocultar OT en estado Inicial, Programado, Impreso o Confirmado")
         conn.execute(
             "INSERT INTO _trabajo_oculto (trabajo_id, oculto_por_legajo, oculto_en, estado_al_ocultar) VALUES (?,?,?,?) "
             "ON CONFLICT(trabajo_id) DO UPDATE SET oculto_por_legajo=excluded.oculto_por_legajo, "
@@ -8403,69 +9756,78 @@ def get_stock(
     search:  Optional[str] = Query(None),
     cliente: Optional[str] = Query(None),
 ):
-    conn = get_db()
-    try:
-        wp: list[str] = []
-        pa: list      = []
-        if cliente:
-            wp.append("p.códigocliente = ?")
-            pa.append(cliente)
-        if search:
-            s = f"%{search.strip()}%"
-            wp.append(
-                "(np.nombrepieza LIKE ? OR np.códigopiezapuestoporcliente LIKE ?"
-                " OR COALESCE(c.nombrefantasía, c.nombrecliente) LIKE ?)"
-            )
-            pa.extend([s, s, s])
+    """Access directo (Fase 1: puro_access media). COALESCE y CASE WHEN no
+    están disponibles en este motor (confirmado en vivo -- ver
+    _proximos_select_access): stock_actual se calcula en Python en vez de en
+    el HAVING (SUM(ajuste_total) puede dar NULL si ningún Trabajo del grupo
+    tiene ajustes, y COALESCE no existe para cubrirlo ahí), y el filtro
+    stock_actual > 0 y el ORDER BY se mueven con él."""
+    wp: list[str] = []
+    pa: list      = []
+    if cliente:
+        wp.append("p.códigocliente = ?")
+        pa.append(cliente)
+    if search:
+        s = f"%{search.strip()}%"
+        wp.append(
+            "(np.nombrepieza LIKE ? OR np.códigopiezapuestoporcliente LIKE ?"
+            " OR IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) LIKE ?)"
+        )
+        pa.extend([s, s, s])
 
-        extra = (" AND " + " AND ".join(wp)) if wp else ""
+    extra = (" AND " + " AND ".join(wp)) if wp else ""
 
-        rows = conn.execute(f"""
-            SELECT
-                np.id                                                  AS pieza_id,
-                np.nombrepieza                                         AS nombre,
-                np.códigopiezapuestoporcliente                         AS codigo,
-                COALESCE(c.nombrefantasía, c.nombrecliente)            AS cliente,
-                c.códigocliente                                        AS cliente_codigo,
-                np.pesoestablecido                                     AS peso,
-                COALESCE(SUM(t.cantidadenviadastock), 0)               AS enviado,
-                COALESCE(SUM(t.cantidaddestock),      0)               AS consumido,
-                COALESCE(SUM(ms_agg.ajuste_total),    0)               AS ajustes,
-                COALESCE(SUM(t.cantidadenviadastock), 0)
-                - COALESCE(SUM(t.cantidaddestock),    0)
-                + COALESCE(SUM(ms_agg.ajuste_total),  0)               AS stock_actual,
-                MAX(CASE WHEN t.cantidadenviadastock > 0
-                         THEN t.ubicaciónstock END)                    AS ubicacion
-            FROM Trabajos t
-            JOIN ItemDetallePedido idp ON t.iditempedido  = idp.iditempedido
-            JOIN Pedidos p             ON idp.idpedido    = p.idpedido
-            JOIN Clientes c            ON p.códigocliente = c.códigocliente
-            JOIN NombreDePiezas np     ON np.id           = idp.idpieza
+    rows = access_directo.ejecutar(f"""
+        SELECT
+            np.id                                                   AS pieza_id,
+            np.nombrepieza                                          AS nombre,
+            np.códigopiezapuestoporcliente                          AS codigo,
+            IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente,
+            c.códigocliente                                         AS cliente_codigo,
+            np.pesoestablecido                                      AS peso,
+            SUM(t.cantidadenviadastock)                             AS enviado,
+            SUM(t.cantidaddestock)                                  AS consumido,
+            SUM(ms_agg.ajuste_total)                                AS ajustes,
+            MAX(IIF(t.cantidadenviadastock > 0, t.ubicaciónstock, NULL)) AS ubicacion
+        FROM ((((Trabajos t
+            INNER JOIN ItemDetallePedido idp ON t.iditempedido  = idp.iditempedido)
+            INNER JOIN Pedidos p             ON idp.idpedido    = p.idpedido)
+            INNER JOIN Clientes c            ON p.códigocliente = c.códigocliente)
+            INNER JOIN NombreDePiezas np     ON np.id           = idp.idpieza)
             LEFT JOIN (
                 SELECT iditemtrabajo, SUM(ajuste) AS ajuste_total
                 FROM ModificacionesStock
                 GROUP BY iditemtrabajo
             ) ms_agg ON ms_agg.iditemtrabajo = t.iditemtrabajo
-            WHERE (t.cantidadenviadastock > 0 OR t.cantidaddestock > 0){extra}
-            GROUP BY np.id, c.códigocliente
-            HAVING stock_actual > 0
-            ORDER BY stock_actual DESC
-        """, pa).fetchall()
+        WHERE (t.cantidadenviadastock > 0 OR t.cantidaddestock > 0){extra}
+        GROUP BY np.id, np.nombrepieza, np.códigopiezapuestoporcliente,
+                 c.nombrefantasía, c.nombrecliente, c.códigocliente, np.pesoestablecido
+    """, pa)
 
-        result = []
-        for r in rows:
-            d = dict(r)
-            peso = r["peso"]
-            d["kg_stock"] = round(peso * r["stock_actual"], 1) if peso and peso > 0 else None
-            result.append(d)
+    result = []
+    total_unidades = 0
+    for r in rows:
+        enviado = r["enviado"] or 0
+        consumido = r["consumido"] or 0
+        ajustes = r["ajustes"] or 0
+        stock_actual = enviado - consumido + ajustes
+        if stock_actual <= 0:
+            continue
+        peso = r["peso"]
+        r["enviado"] = enviado
+        r["consumido"] = consumido
+        r["ajustes"] = ajustes
+        r["stock_actual"] = stock_actual
+        r["kg_stock"] = round(peso * stock_actual, 1) if peso and peso > 0 else None
+        total_unidades += stock_actual
+        result.append(r)
+    result.sort(key=lambda d: d["stock_actual"], reverse=True)
 
-        return {
-            "items":          result,
-            "total_unidades": sum(r["stock_actual"] for r in rows),
-            "total_piezas":   len(result),
-        }
-    finally:
-        conn.close()
+    return {
+        "items":          result,
+        "total_unidades": total_unidades,
+        "total_piezas":   len(result),
+    }
 
 
 # ── Frontend ──────────────────────────────────────────────────────────────────
@@ -8473,7 +9835,47 @@ def get_stock(
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon():
     from fastapi.responses import Response
+    fav = FRONTEND / "favicon.ico"
+    if fav.exists():
+        return FileResponse(fav, media_type="image/x-icon")
     return Response(status_code=204)
+
+
+@app.get("/acceso_directo.url", include_in_schema=False)
+def descargar_acceso_directo(request: Request):
+    """Acceso directo de Windows (.url) a esta app, con el ícono JR. El
+    IconFile apunta al favicon.ico en disco -- funciona porque esta app vive
+    siempre en esta misma PC (no hay un segundo server corriendo en otra
+    máquina), así que ese path local es válido sin importar desde qué URL
+    (localhost o la IP de red) se haya pedido la descarga."""
+    from fastapi.responses import Response
+    base = str(request.base_url).rstrip("/")
+    fav = FRONTEND / "favicon.ico"
+    icon_lines = f"IconFile={fav}\r\nIconIndex=0\r\n" if fav.exists() else ""
+    contenido = f"[InternetShortcut]\r\nURL={base}/\r\n{icon_lines}"
+    return Response(
+        content=contenido,
+        media_type="application/internet-shortcut",
+        headers={"Content-Disposition": 'attachment; filename="GNC API.url"'},
+    )
+
+
+@app.get("/kiosk.apk", include_in_schema=False)
+def descargar_kiosk_apk():
+    """APK de la app Android 'GNC API' (WebView en modo kiosco, ver
+    mobile_kiosk/). Se sirve desde acá para poder instalarla en una tablet
+    de la red local abriendo esta URL en su navegador, sin cable ni PC
+    intermedia -- la tablet ya tiene que estar en la misma red para usar la
+    app, así que también puede bajarla por ahí. No requiere login: una
+    tablet recién llegada todavía no tiene sesión en GNC API."""
+    apk = ROOT / "mobile_kiosk" / "release" / "gnc-kiosk.apk"
+    if not apk.exists():
+        return JSONResponse({"error": "APK no encontrado"}, 404)
+    return FileResponse(
+        apk,
+        media_type="application/vnd.android.package-archive",
+        filename="GNC API.apk",
+    )
 
 
 @app.get("/")
@@ -8481,7 +9883,8 @@ def serve_index():
     index = FRONTEND / "index.html"
     if not index.exists():
         return JSONResponse({"error": "Frontend no encontrado"}, 404)
-    return FileResponse(index, headers={"Cache-Control": "no-store"})
+    html = inject_asset_versions(index.read_text(encoding="utf-8"), FRONTEND)
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -10139,6 +11542,236 @@ def delete_sinter_foto(sid: int, mm: int, user: dict = Depends(_require_sinteriz
     return {"ok": True}
 
 
+# Foto de modelo subida desde la app (celular o PC) -- mismo patrón de 3
+# endpoints que la foto de medición de sinterizado arriba (POST/GET/DELETE,
+# un slot fijo por clave, sin guardar nada en la fila de la base). Se sirve
+# con auth (no es una URL pública como /api/fotos/modelos/{filename}, que
+# apunta al share de solo lectura) porque el archivo vive en el disco de la
+# app, no en un recurso ya público.
+#
+# "Eliminar" de alguien sin ser admin NO borra el archivo: lo oculta y deja
+# registro de quién y cuándo (ver _dato_oculto_marcar) -- pedido explícito,
+# para poder restaurar un error de un operario. Solo el admin borra de
+# verdad (y de paso limpia cualquier registro de ocultamiento viejo, que ya
+# no tendría sentido sin el archivo). Una foto oculta sigue invisible para
+# cualquiera que no sea admin (el GET le devuelve 404 igual que si no
+# existiera); el admin la sigue viendo, para poder restaurarla o confirmarla.
+def _dato_oculto_get(conn: sqlite3.Connection, tipo: str, clave: int):
+    return conn.execute(
+        "SELECT oculta_por_legajo, oculta_en FROM _dato_oculto WHERE tipo=? AND clave=?",
+        (tipo, clave),
+    ).fetchone()
+
+
+def _dato_oculto_info(conn: sqlite3.Connection, tipo: str, clave: int) -> Optional[dict]:
+    """Para mostrarle al admin quién ocultó una foto y cuándo (ver GET
+    /api/modelos/{id} y GET /api/piezas/{id} -- se resuelve ahí, no en el GET
+    de la imagen en sí, que solo necesita saber si está oculta o no."""
+    fila = _dato_oculto_get(conn, tipo, clave)
+    if not fila:
+        return None
+    nombre = conn.execute(
+        "SELECT nombre FROM _usuarios WHERE legajo=?", (fila["oculta_por_legajo"],)
+    ).fetchone()
+    return {"por": nombre[0] if nombre else None, "en": fila["oculta_en"]}
+
+
+def _dato_oculto_marcar(conn: sqlite3.Connection, tipo: str, clave: int, legajo: int) -> None:
+    conn.execute(
+        "INSERT INTO _dato_oculto (tipo, clave, oculta_por_legajo, oculta_en) VALUES (?,?,?,?) "
+        "ON CONFLICT(tipo, clave) DO UPDATE SET oculta_por_legajo=excluded.oculta_por_legajo, "
+        "oculta_en=excluded.oculta_en",
+        (tipo, clave, legajo, datetime.now().isoformat()),
+    )
+    conn.commit()
+
+
+def _dato_oculto_quitar(conn: sqlite3.Connection, tipo: str, clave: int) -> None:
+    conn.execute("DELETE FROM _dato_oculto WHERE tipo=? AND clave=?", (tipo, clave))
+    conn.commit()
+
+
+@app.post("/api/modelos/{codigo}/foto_subida")
+async def post_modelo_foto_subida(codigo: int, file: UploadFile = File(...), user: dict = Depends(_get_auth_user)):
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "Archivo vacío")
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(413, "Foto demasiado grande (máximo 15 MB)")
+    path = _modelo_foto_subida_path(codigo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    conn = get_db()
+    try:
+        _dato_oculto_quitar(conn, "modelo", codigo)  # foto nueva: el ocultamiento viejo ya no aplica
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/modelos/{codigo}/foto_subida")
+def get_modelo_foto_subida(codigo: int, user: dict = Depends(_get_auth_user)):
+    path = _modelo_foto_subida_path(codigo)
+    if not path.exists():
+        raise HTTPException(404, "Sin foto subida para este modelo")
+    if not user["is_admin"]:
+        conn = get_db()
+        try:
+            if _dato_oculto_get(conn, "modelo", codigo):
+                raise HTTPException(404, "Sin foto subida para este modelo")
+        finally:
+            conn.close()
+    return FileResponse(str(path), media_type="image/jpeg")
+
+
+@app.delete("/api/modelos/{codigo}/foto_subida")
+def delete_modelo_foto_subida(codigo: int, user: dict = Depends(_get_auth_user)):
+    if user["is_admin"]:
+        _modelo_foto_subida_path(codigo).unlink(missing_ok=True)
+        conn = get_db()
+        try:
+            _dato_oculto_quitar(conn, "modelo", codigo)
+        finally:
+            conn.close()
+        return {"ok": True, "eliminada": True}
+    conn = get_db()
+    try:
+        _dato_oculto_marcar(conn, "modelo", codigo, user["legajo"])
+    finally:
+        conn.close()
+    return {"ok": True, "oculta": True}
+
+
+@app.post("/api/modelos/{codigo}/foto_subida/restaurar")
+def restaurar_modelo_foto_subida(codigo: int, user: dict = Depends(_require_admin)):
+    conn = get_db()
+    try:
+        _dato_oculto_quitar(conn, "modelo", codigo)
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+# Foto de la pieza ya terminada -- mismo patrón otra vez (ocultar en vez de
+# borrar si quien elimina no es admin). No tiene equivalente en Access (ver
+# FOTOS_PIEZAS arriba).
+@app.post("/api/piezas/{pieza_id}/foto")
+async def post_pieza_foto(pieza_id: int, file: UploadFile = File(...), user: dict = Depends(_get_auth_user)):
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "Archivo vacío")
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(413, "Foto demasiado grande (máximo 15 MB)")
+    path = _pieza_foto_path(pieza_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    conn = get_db()
+    try:
+        _dato_oculto_quitar(conn, "pieza", pieza_id)
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/piezas/{pieza_id}/foto")
+def get_pieza_foto(pieza_id: int, user: dict = Depends(_get_auth_user)):
+    path = _pieza_foto_path(pieza_id)
+    if not path.exists():
+        raise HTTPException(404, "Sin foto para esta pieza")
+    if not user["is_admin"]:
+        conn = get_db()
+        try:
+            if _dato_oculto_get(conn, "pieza", pieza_id):
+                raise HTTPException(404, "Sin foto para esta pieza")
+        finally:
+            conn.close()
+    return FileResponse(str(path), media_type="image/jpeg")
+
+
+@app.delete("/api/piezas/{pieza_id}/foto")
+def delete_pieza_foto(pieza_id: int, user: dict = Depends(_get_auth_user)):
+    if user["is_admin"]:
+        _pieza_foto_path(pieza_id).unlink(missing_ok=True)
+        conn = get_db()
+        try:
+            _dato_oculto_quitar(conn, "pieza", pieza_id)
+        finally:
+            conn.close()
+        return {"ok": True, "eliminada": True}
+    conn = get_db()
+    try:
+        _dato_oculto_marcar(conn, "pieza", pieza_id, user["legajo"])
+    finally:
+        conn.close()
+    return {"ok": True, "oculta": True}
+
+
+@app.post("/api/piezas/{pieza_id}/foto/restaurar")
+def restaurar_pieza_foto(pieza_id: int, user: dict = Depends(_require_admin)):
+    conn = get_db()
+    try:
+        _dato_oculto_quitar(conn, "pieza", pieza_id)
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+# Peso real (medido) de la pieza terminada -- mismo patrón de ocultar en vez
+# de borrar que la foto. Distinto de NombreDePiezas.pesoestablecido (el peso
+# teórico que ya traía Access): este es el valor real que se pesa al cargar
+# la foto de pieza terminada, cuando todavía no hay uno cargado.
+@app.post("/api/piezas/{pieza_id}/peso_real")
+async def post_pieza_peso_real(pieza_id: int, request: Request, user: dict = Depends(_get_auth_user)):
+    body = await request.json()
+    try:
+        peso_kg = float(body.get("peso_kg"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "peso_kg inválido")
+    if not (peso_kg > 0) or peso_kg > 10000:
+        raise HTTPException(400, "peso_kg fuera de rango")
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO _pieza_peso_real (pieza_id, peso_kg, cargado_por_legajo, cargado_en) VALUES (?,?,?,?) "
+            "ON CONFLICT(pieza_id) DO UPDATE SET peso_kg=excluded.peso_kg, "
+            "cargado_por_legajo=excluded.cargado_por_legajo, cargado_en=excluded.cargado_en",
+            (pieza_id, peso_kg, user["legajo"], datetime.now().isoformat()),
+        )
+        conn.commit()
+        _dato_oculto_quitar(conn, "pieza_peso", pieza_id)
+    finally:
+        conn.close()
+    return {"ok": True, "peso_kg": peso_kg}
+
+
+@app.delete("/api/piezas/{pieza_id}/peso_real")
+def delete_pieza_peso_real(pieza_id: int, user: dict = Depends(_get_auth_user)):
+    conn = get_db()
+    try:
+        if user["is_admin"]:
+            conn.execute("DELETE FROM _pieza_peso_real WHERE pieza_id=?", (pieza_id,))
+            conn.commit()
+            _dato_oculto_quitar(conn, "pieza_peso", pieza_id)
+            return {"ok": True, "eliminado": True}
+        _dato_oculto_marcar(conn, "pieza_peso", pieza_id, user["legajo"])
+        return {"ok": True, "oculto": True}
+    finally:
+        conn.close()
+
+
+@app.post("/api/piezas/{pieza_id}/peso_real/restaurar")
+def restaurar_pieza_peso_real(pieza_id: int, user: dict = Depends(_require_admin)):
+    conn = get_db()
+    try:
+        _dato_oculto_quitar(conn, "pieza_peso", pieza_id)
+        fila = conn.execute(
+            "SELECT peso_kg FROM _pieza_peso_real WHERE pieza_id=?", (pieza_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return {"ok": True, "peso_kg": fila["peso_kg"] if fila else None}
+
+
 # ── Procedimientos (módulo general: contenido editable tipo blog, por bloques)
 # Fase 1 del plan: solo backend (tablas + endpoints). El contenido es JSON
 # {blocks:[{type,data},...]} tipo Editor.js -- el backend valida la FORMA
@@ -10171,15 +11804,21 @@ _PROC_ARCHIVO_TIPOS = {
 }
 
 
+_PROC_GET_SELECT = (
+    "SELECT p.*, COALESCE(t.requiere_aprobacion, 1) as requiere_aprobacion "
+    "FROM _procedimientos p LEFT JOIN _procedimientos_tipos t ON t.id = p.tipo_id "
+)
+
+
 def _proc_get(conn, pid: int):
-    r = conn.execute("SELECT * FROM _procedimientos WHERE id=? AND estado<>'archivado'", (pid,)).fetchone()
+    r = conn.execute(_PROC_GET_SELECT + "WHERE p.id=? AND p.estado<>'archivado'", (pid,)).fetchone()
     if not r:
         raise HTTPException(404, "Procedimiento no encontrado")
     return r
 
 
 def _proc_get_by_codigo(conn, codigo: str):
-    r = conn.execute("SELECT * FROM _procedimientos WHERE codigo=? AND estado<>'archivado'", (codigo,)).fetchone()
+    r = conn.execute(_PROC_GET_SELECT + "WHERE p.codigo=? AND p.estado<>'archivado'", (codigo,)).fetchone()
     if not r:
         raise HTTPException(404, "Procedimiento no encontrado")
     return r
@@ -10191,11 +11830,17 @@ def _proc_dict(r, incluir_borrador: bool = True) -> dict:
     es para cualquiera. El resto de los campos de borrador (estado, motivo,
     quién, cuándo) sí quedan visibles para todo el que puede ver el
     documento: no es un secreto que haya un cambio pendiente, solo el
-    contenido de ese cambio."""
+    contenido de ese cambio.
+
+    requiere_aprobacion viene ya resuelto por el JOIN de _proc_get/
+    _proc_get_by_codigo (default 1 si el documento no tiene tipo_id) --
+    acá solo se normaliza a bool para que el frontend no tenga que cruzar
+    el catálogo de tipos a mano para decidir el texto del modal de guardado."""
     d = dict(r)
     d["contenido"] = json.loads(d["contenido"] or "{}")
     d["metadatos"] = json.loads(d["metadatos"]) if d.get("metadatos") else None
     d["borrador_contenido"] = json.loads(d["borrador_contenido"]) if d.get("borrador_contenido") else None
+    d["requiere_aprobacion"] = bool(d.get("requiere_aprobacion", 1))
     if not incluir_borrador:
         d["borrador_contenido"] = None
         d["borrador_titulo"] = None
@@ -10313,6 +11958,7 @@ def _proc_tipo_validar(conn, v):
 
 def _proc_tipo_dict(r) -> dict:
     return {"id": r["id"], "sigla": r["sigla"], "nombre": r["nombre"],
+            "requiere_aprobacion": bool(r["requiere_aprobacion"]) if "requiere_aprobacion" in r.keys() else True,
             "modificado_por_nombre": r["modificado_por_nombre"], "modificado_en": r["modificado_en"]}
 
 
@@ -10361,11 +12007,12 @@ def _proc_limpiar_huerfanos(proc_id: int, contenido: dict) -> None:
 
 @app.get("/api/procedimientos")
 def get_procedimientos(user: dict = Depends(_get_auth_user)):
-    """Listado liviano para la pestaña principal «Procedimientos» (ver el
-    permiso de página 'procedimientos' en _ALL_SECCIONES -- eso gatea que el
-    ÍTEM DEL MENÚ aparezca; una vez adentro, CADA fila se filtra sola por su
-    propio seccion_ver, así que no hace falta ningún otro chequeo acá: ya es
-    el mismo criterio que el GET de un procedimiento individual)."""
+    """Listado liviano para la sub-pestaña «Biblioteca» de la pestaña
+    fusionada «Documentos» (ver el permiso de página 'documentos' en
+    _ALL_SECCIONES -- eso gatea que el ÍTEM DEL MENÚ aparezca; una vez
+    adentro, CADA fila se filtra sola por su propio seccion_ver, así que no
+    hace falta ningún otro chequeo acá: ya es el mismo criterio que el GET
+    de un procedimiento individual)."""
     conn = get_db()
     try:
         rows = conn.execute(
@@ -10407,14 +12054,15 @@ async def post_procedimiento_tipo(req: Request, user: dict = Depends(_require_pr
     nombre = str(body.get("nombre") or "").strip()
     if not nombre or len(nombre) > 200:
         raise HTTPException(400, "Nombre obligatorio (máximo 200 caracteres)")
+    requiere_aprobacion = 1 if body.get("requiere_aprobacion", True) else 0
     ahora = datetime.now().isoformat()
     conn = get_db()
     try:
         try:
             cur = conn.execute(
-                "INSERT INTO _procedimientos_tipos (sigla, nombre, creado_por_legajo, creado_por_nombre, creado_en, "
-                "modificado_por_legajo, modificado_por_nombre, modificado_en) VALUES (?,?,?,?,?,?,?,?)",
-                (sigla, nombre, user["legajo"], user["nombre"], ahora, user["legajo"], user["nombre"], ahora)
+                "INSERT INTO _procedimientos_tipos (sigla, nombre, requiere_aprobacion, creado_por_legajo, creado_por_nombre, creado_en, "
+                "modificado_por_legajo, modificado_por_nombre, modificado_en) VALUES (?,?,?,?,?,?,?,?,?)",
+                (sigla, nombre, requiere_aprobacion, user["legajo"], user["nombre"], ahora, user["legajo"], user["nombre"], ahora)
             )
         except sqlite3.IntegrityError:
             raise HTTPException(409, f"Ya existe un tipo de documento con la sigla '{sigla}'")
@@ -10435,6 +12083,7 @@ async def put_procedimiento_tipo(tid: int, req: Request, user: dict = Depends(_r
     nombre = str(body.get("nombre") or "").strip()
     if not nombre or len(nombre) > 200:
         raise HTTPException(400, "Nombre obligatorio (máximo 200 caracteres)")
+    requiere_aprobacion = 1 if body.get("requiere_aprobacion", True) else 0
     conn = get_db()
     try:
         if not conn.execute("SELECT 1 FROM _procedimientos_tipos WHERE id=?", (tid,)).fetchone():
@@ -10442,8 +12091,8 @@ async def put_procedimiento_tipo(tid: int, req: Request, user: dict = Depends(_r
         ahora = datetime.now().isoformat()
         try:
             conn.execute(
-                "UPDATE _procedimientos_tipos SET sigla=?, nombre=?, modificado_por_legajo=?, modificado_por_nombre=?, modificado_en=? WHERE id=?",
-                (sigla, nombre, user["legajo"], user["nombre"], ahora, tid)
+                "UPDATE _procedimientos_tipos SET sigla=?, nombre=?, requiere_aprobacion=?, modificado_por_legajo=?, modificado_por_nombre=?, modificado_en=? WHERE id=?",
+                (sigla, nombre, requiere_aprobacion, user["legajo"], user["nombre"], ahora, tid)
             )
         except sqlite3.IntegrityError:
             conn.rollback()
@@ -10695,11 +12344,39 @@ async def put_procedimiento_borrador(pid: int, req: Request, user: dict = Depend
         conn.close()
 
 
+def _proc_aplicar_borrador(conn, pid: int, r, motivo: Optional[str], legajo: int, nombre: str, ahora: str) -> None:
+    """Archiva la versión VIEJA en _procedimientos_versiones (motivo='reemplazo',
+    con el motivo del cambio como nota) y aplica el borrador como publicado
+    (titulo/contenido, revision+1, limpia borrador_*). No comitea -- lo
+    decide el llamador. Compartido por post_procedimiento_borrador_aprobar
+    (otra persona aprueba) y post_procedimiento_borrador_enviar cuando el
+    tipo del documento no exige esa segunda persona (ver 'requiere_aprobacion'
+    en _procedimientos_tipos) -- ahí el 'aprobador' es el propio autor,
+    publicado al toque, pero con el mismo rastro de auditoría."""
+    conn.execute(
+        "INSERT INTO _procedimientos_versiones (procedimiento_id, titulo, contenido, metadatos, motivo, nota, creado_por_legajo, creado_por_nombre, creado_en) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (pid, r["titulo"], r["contenido"], r["metadatos"], "reemplazo", r["borrador_motivo"] or motivo, legajo, nombre, ahora)
+    )
+    conn.execute(
+        "UPDATE _procedimientos SET titulo=?, contenido=?, revision=revision+1, "
+        "borrador_estado=NULL, borrador_titulo=NULL, borrador_contenido=NULL, borrador_motivo=NULL, "
+        "borrador_motivo_rechazo=NULL, borrador_por_legajo=NULL, borrador_por_nombre=NULL, "
+        "borrador_creado_en=NULL, borrador_enviado_en=NULL, borrador_modificado_en=NULL, "
+        "modificado_por_legajo=?, modificado_por_nombre=?, modificado_en=? WHERE id=?",
+        (r["borrador_titulo"], r["borrador_contenido"], legajo, nombre, ahora, pid)
+    )
+    _proc_limpiar_huerfanos(pid, json.loads(r["borrador_contenido"]))
+
+
 @app.post("/api/procedimientos/{pid}/borrador/enviar")
 async def post_procedimiento_borrador_enviar(pid: int, req: Request, user: dict = Depends(_require_procedimientos_editar)):
-    """"Guardar" en el editor: pasa el borrador a pendiente de aprobación.
-    Pide el motivo (qué se cambió) -- es lo que lee quien lo tenga que
-    aprobar, no un checkpoint más del historial de autoguardados."""
+    """"Guardar" en el editor. Si el tipo del documento exige aprobación
+    (default, ver 'requiere_aprobacion' en _procedimientos_tipos), pasa el
+    borrador a pendiente de aprobación -- el motivo es lo que lee quien lo
+    tenga que aprobar. Si el tipo NO la exige (ej. "SD", notas operativas de
+    seguimiento), se publica directo: mismo rastro de auditoría (versión
+    vieja archivada, motivo guardado), sin esperar una segunda persona."""
     body = await req.json()
     if not isinstance(body, dict):
         raise HTTPException(400, "Cuerpo inválido")
@@ -10714,11 +12391,14 @@ async def post_procedimiento_borrador_enviar(pid: int, req: Request, user: dict 
         if r["borrador_estado"] != "editando":
             raise HTTPException(409, "No hay un borrador en edición para enviar")
         ahora = datetime.now().isoformat()
-        conn.execute(
-            "UPDATE _procedimientos SET borrador_estado='pendiente_aprobacion', borrador_motivo=?, "
-            "borrador_enviado_en=?, borrador_modificado_en=? WHERE id=?",
-            (motivo, ahora, ahora, pid)
-        )
+        if r["requiere_aprobacion"]:
+            conn.execute(
+                "UPDATE _procedimientos SET borrador_estado='pendiente_aprobacion', borrador_motivo=?, "
+                "borrador_enviado_en=?, borrador_modificado_en=? WHERE id=?",
+                (motivo, ahora, ahora, pid)
+            )
+        else:
+            _proc_aplicar_borrador(conn, pid, r, motivo, user["legajo"], user["nombre"], ahora)
         conn.commit()
         return _proc_dict(_proc_get(conn, pid))
     finally:
@@ -10741,21 +12421,8 @@ def post_procedimiento_borrador_aprobar(pid: int, user: dict = Depends(_require_
         if r["borrador_por_legajo"] == user["legajo"]:
             raise HTTPException(403, "No podés aprobar tu propio borrador -- hace falta otra persona con permiso de editar procedimientos")
         ahora = datetime.now().isoformat()
-        conn.execute(
-            "INSERT INTO _procedimientos_versiones (procedimiento_id, titulo, contenido, metadatos, motivo, nota, creado_por_legajo, creado_por_nombre, creado_en) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (pid, r["titulo"], r["contenido"], r["metadatos"], "reemplazo", r["borrador_motivo"], user["legajo"], user["nombre"], ahora)
-        )
-        conn.execute(
-            "UPDATE _procedimientos SET titulo=?, contenido=?, revision=revision+1, "
-            "borrador_estado=NULL, borrador_titulo=NULL, borrador_contenido=NULL, borrador_motivo=NULL, "
-            "borrador_motivo_rechazo=NULL, borrador_por_legajo=NULL, borrador_por_nombre=NULL, "
-            "borrador_creado_en=NULL, borrador_enviado_en=NULL, borrador_modificado_en=NULL, "
-            "modificado_por_legajo=?, modificado_por_nombre=?, modificado_en=? WHERE id=?",
-            (r["borrador_titulo"], r["borrador_contenido"], user["legajo"], user["nombre"], ahora, pid)
-        )
+        _proc_aplicar_borrador(conn, pid, r, None, user["legajo"], user["nombre"], ahora)
         conn.commit()
-        _proc_limpiar_huerfanos(pid, json.loads(r["borrador_contenido"]))
         return _proc_dict(_proc_get(conn, pid))
     finally:
         conn.close()
