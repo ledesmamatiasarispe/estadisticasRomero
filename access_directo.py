@@ -1,21 +1,8 @@
-"""access_directo.py — Cliente del sidecar de lectura directa a Access
-(access_sidecar.ps1). Reemplaza al sync (sync.py + sync_access.ps1, que
-quedan en el código pero pausados -- ver _launcher_config.sync_pausado en
-main.py) para toda función que lee datos originados en Access: en vez de
-una copia en SQLite, cada endpoint llama a ejecutar() con el SELECT (en
-dialecto Jet/ACE, no SQLite) que necesita.
+"""Cliente del conector de lectura directa a Access (access_sidecar.ps1).
 
-Sin fallback a SQLite, a propósito (pedido explícito del usuario): si
-Access no responde, ejecutar() lanza AccessNoDisponible -- no hay ningún
-camino que devuelva datos viejos silenciosos. main.py registra un
-exception_handler global para esa excepción (ver "Access directo" en
-main.py) que la convierte en 503 con el detalle real, así cada endpoint
-convertido no necesita su propio try/except.
-
-Las tablas propias de GNC_API (prefijo `_`, ej. _trabajo_operario_asignado,
-_prov_*) NO existen en Access y nunca van a venir de acá -- siguen y van a
-seguir viniendo de SQLite sin importar qué tan lejos llegue esta conversión;
-un endpoint "mixto" pide las dos cosas y las combina en Python.
+Las consultas usan el dialecto Jet/ACE. Si Access no responde, ejecutar()
+lanza AccessNoDisponible y la API responde con HTTP 503. Los datos propios
+de GNC se guardan en SQLite.
 """
 import asyncio
 import json
@@ -144,7 +131,10 @@ def ping() -> dict:
         raise AccessNoDisponible(f"No se pudo conectar a Access: {e}") from e
 
 
-def ejecutar(sql: str, params: list | None = None, timeout: float = 30.0) -> list[dict]:
+def ejecutar(
+    sql: str, params: list | None = None, timeout: float = 30.0, *,
+    offset: int = 0, limite: int | None = None,
+) -> list[dict]:
     """Ejecuta un SELECT parametrizado contra Access (dialecto Jet/ACE, NO
     SQLite: Year()/DateAdd() en vez de strftime()/date(), JOIN con
     paréntesis anidados, sin OFFSET -- paginar por cursor). `params` se
@@ -153,7 +143,7 @@ def ejecutar(sql: str, params: list | None = None, timeout: float = 30.0) -> lis
     lista vacía para silenciar un error real; un 0 filas genuino y un
     "no pude conectarme" tienen que distinguirse siempre."""
     asegurar_sidecar()
-    body = json.dumps({"sql": sql, "params": params or []}).encode("utf-8")
+    body = json.dumps({"sql": sql, "params": params or [], "offset": offset, "limite": limite}).encode("utf-8")
     req = urllib.request.Request(
         f"{SIDECAR_URL}/sql", data=body, method="POST",
         headers={"Content-Type": "application/json"},

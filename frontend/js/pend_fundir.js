@@ -144,38 +144,23 @@ const _PEND_FUNDIR_LEYENDA_BATIPLANE_HTML = `
     </span>
   </div>`;
 
-async function _renderPendienteFundirChart(canvasId, subtitleId, meses) {
+async function _renderPendienteFundirChart(canvasId, subtitleId, meses, mantenerCalendario = false) {
   const canvas = $id(canvasId);
   if (!canvas) return;
-  const m = meses != null ? meses : _pendFundirMeses;
+  const m = Number(meses ?? _pendFundirMeses);
   _pendFundirMeses = m;
   let data;
   try { data = await api('/api/dashboard/pendiente_fundir?' + _pendFundirQS({ meses: m })); }
   catch (e) { return; }
+  if ($id(canvasId) !== canvas) return;
   _pendFundirData = data;
   _pendFundirIds  = { canvasId, subtitleId };
-  // El HTML recien renderizado siempre arranca en modo grafico (el div del
-  // calendario nace oculto) -- si el usuario navega afuera estando en modo
-  // calendario, hay que resincronizar el flag con ese estado por defecto.
-  _pendFundirCalMode = false;
-  // Invalida el calendario cacheado -- _togglePendFundirCal solo pide datos
-  // nuevos cuando _pendFundirCalData es null (para no repetir el fetch al
-  // tildar/destildar el modo calendario dentro de la MISMA visita a la
-  // pantalla). Sin este reset, una vez cargado una vez quedaba pegado para
-  // siempre en esa sesión -- invisible en index.html (la gente navega y
-  // recarga seguido), pero rompía la Presentación/kiosk: la diapositiva de
-  // calendario rota y vuelve a mostrarse durante días sin que la pestaña se
-  // recargue nunca, así que mostraba datos de hace días pegados.
-  _pendFundirCalData = null;
-  // Mismo motivo: la última colada real/secuencia de coladas sugeridas
-  // (Ajuste de Composición) también tiene que refrescarse en cada entrada
-  // fresca a la pantalla.
-  _pendFundirColadaSugerida = null;
-  _pendFundirSecuenciaColadas = null;
-  _pendFundirSecuenciaColadasPromesa = null;
+  if (!mantenerCalendario) _pendFundirCalMode = false;
+  _pendFundirInvalidarPeriodo();
   _pendFundirColadasRealesCache = {};
   _pendFundirColadasRealesPromesas = {};
   _drawPendienteFundirChart(canvasId, subtitleId, data);
+  if (_pendFundirCalMode) await _pendFundirMostrarCalendario();
 }
 
 function _pendFundirModos() {
@@ -204,20 +189,56 @@ function _ciclarPendFundirModo() {
 // entrega (sumando todos los materiales) en vez de por material -- responde
 // "cuanto vence cada dia" en lugar de "cuanto pendiente hay por material".
 let _pendFundirCalMode   = false;
-let _pendFundirCalData   = null;  // {dias, sin_fecha, entregadas: {fecha: segmento}}
+let _pendFundirCalData   = null;  // {meses, dias, sin_fecha, entregadas}
 let _pendFundirCalCursor = null;  // Date (dia 1 del mes mostrado)
-const _PEND_FUNDIR_MESES_ALERTAS = 6;
+let _pendFundirCalPeticion = null;
 
 function _pendFundirCalId(canvasId) { return canvasId.replace('chart-', 'cal-'); }
 function _fechaISO(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
 function _mesDeHoy() { const d = new Date(); d.setDate(1); d.setHours(0, 0, 0, 0); return d; }
 
 async function _pendFundirCargarCalendario(meses) {
-  const datos = api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses, incluir_entregadas: true }));
-  const alertas = _pendFundirCargarBaseAlertas(Number(meses) === _PEND_FUNDIR_MESES_ALERTAS ? datos : null)
-    .catch(() => null);
-  const [calendario, diasAlertas] = await Promise.all([datos, alertas]);
-  return { ...calendario, diasAlertas };
+  const [calendario] = await Promise.all([
+    api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses, incluir_entregadas: true })),
+    _pendFundirCargarConfiguracionAlertas().catch(() => {}),
+  ]);
+  return { ...calendario, meses };
+}
+
+function _pendFundirInvalidarPeriodo() {
+  _pendFundirCalData = null;
+  _pendFundirCalPeticion = null;
+  _pendFundirSecuenciaColadas = null;
+  _pendFundirSecuenciaColadasPromesa = null;
+}
+
+function _pendFundirCambiarMeses(meses) {
+  if (_pendFundirMeses === meses) return;
+  _pendFundirMeses = meses;
+  _pendFundirInvalidarPeriodo();
+  if (_pendFundirCalMode) return _pendFundirMostrarCalendario();
+}
+
+async function _pendFundirMostrarCalendario() {
+  const canvasId = _pendFundirIds?.canvasId;
+  const calBox = canvasId && $id(_pendFundirCalId(canvasId));
+  if (!calBox) return;
+  if (!_pendFundirCalCursor) _pendFundirCalCursor = _mesDeHoy();
+  if (!_pendFundirCalData) {
+    calBox.innerHTML = '<div class="empty">Cargando&#8230;</div>';
+    const peticion = _pendFundirCalPeticion ||= _pendFundirCargarCalendario(_pendFundirMeses);
+    try {
+      const data = await peticion;
+      if (_pendFundirCalPeticion !== peticion) return;
+      _pendFundirCalData = data;
+    } catch (e) {
+      if (_pendFundirCalPeticion === peticion) calBox.innerHTML = '<div class="empty">No se pudo cargar</div>';
+      return;
+    } finally {
+      if (_pendFundirCalPeticion === peticion) _pendFundirCalPeticion = null;
+    }
+  }
+  if (_pendFundirCalMode && $id(_pendFundirCalId(canvasId)) === calBox) _renderPendFundirCalendario(canvasId);
 }
 
 async function _togglePendFundirCal() {
@@ -237,14 +258,7 @@ async function _togglePendFundirCal() {
   if (acciones) acciones.style.display = _pendFundirCalMode ? 'none' : '';
   if (calBtn) calBtn.textContent = _pendFundirCalMode ? '📊 Volver al gráfico' : '📅 Modo calendario';
 
-  if (!_pendFundirCalMode) return;
-  if (!_pendFundirCalCursor) _pendFundirCalCursor = _mesDeHoy();
-  if (!_pendFundirCalData) {
-    if (calBox) calBox.innerHTML = '<div class="empty">Cargando&#8230;</div>';
-    try { _pendFundirCalData = await _pendFundirCargarCalendario(_pendFundirMeses); }
-    catch (e) { if (calBox) calBox.innerHTML = '<div class="empty">No se pudo cargar</div>'; return; }
-  }
-  _renderPendFundirCalendario(canvasId);
+  if (_pendFundirCalMode) await _pendFundirMostrarCalendario();
 }
 
 let _pendFundirCalVista = 'mes'; // 'mes' | 'año'
@@ -325,7 +339,6 @@ function _pendFundirCalSinFechaHtml() {
 // quede con un dato de hace días). {} (objeto con todo en null) una vez que
 // se pidió y no hay dato (Ajuste no tiene credenciales o no contestó) -- para
 // no reintentar en cada re-render de la MISMA visita.
-let _pendFundirColadaSugerida = null;
 async function _pendFundirCargarColadaSugerida() {
   try { return await api('/api/fundicion/proxima_colada_sugerida') || {}; }
   catch (e) { return {}; }
@@ -369,22 +382,24 @@ let _pendFundirSecuenciaColadasPromesa = null;
 function _pendFundirAsegurarSecuenciaColadas() {
   if (_pendFundirSecuenciaColadas !== null) return Promise.resolve(_pendFundirSecuenciaColadas);
   if (!_pendFundirSecuenciaColadasPromesa) {
-    _pendFundirSecuenciaColadasPromesa = _pendFundirCargarSecuenciaColadas().then(d => {
-      _pendFundirSecuenciaColadas = d;
-      _pendFundirSecuenciaColadasPromesa = null;
+    const peticion = _pendFundirCargarSecuenciaColadas(_pendFundirMeses).then(d => {
+      if (_pendFundirSecuenciaColadasPromesa === peticion) {
+        _pendFundirSecuenciaColadas = d;
+        _pendFundirSecuenciaColadasPromesa = null;
+      }
       return d;
     });
+    _pendFundirSecuenciaColadasPromesa = peticion;
   }
   return _pendFundirSecuenciaColadasPromesa;
 }
-async function _pendFundirCargarSecuenciaColadas() {
+async function _pendFundirCargarSecuenciaColadas(meses) {
   const sugerida = await _pendFundirCargarColadaSugerida();
-  _pendFundirColadaSugerida = sugerida;
   if (!sugerida.dia_colada_sugerido) return [];
   let vencidos, proximos;
   try {
     [vencidos, proximos] = await Promise.all([
-      api('/api/dashboard/vencidos?' + _pendFundirQS({ meses: _pendFundirMeses })),
+      api('/api/dashboard/vencidos?' + _pendFundirQS({ meses })),
       api('/api/dashboard/proximos'),
     ]);
   } catch (e) { return []; }
@@ -532,7 +547,7 @@ function _renderPendFundirCalendario(canvasId) {
   const añoHoy = new Date().getFullYear();
   const añosFeriados = new Set([añoHoy, añoHoy + 1, año, año + 1, ...diasVisibles.map(fecha => fecha.getFullYear())]);
   const faltanFeriados = [...añosFeriados].filter(a => !_pendFundirFeriadosCache[a]);
-  const faltaSecuencia = _pendFundirSecuenciaColadas === null;
+  const faltaSecuencia = _pendFundirCalModo === 'sugerido' && _pendFundirSecuenciaColadas === null;
   // Coladas reales: solo las usa la vista mensual (badge "N colada(s) real(es)"
   // en el día) -- la anual no las muestra, así que no hay nada que esperar ahí.
   const desde = esAnual ? '' : _fechaISO(diasVisibles[0]);
@@ -1235,14 +1250,31 @@ function _pendFundirFmtNecesarias(n) {
   return Number(n).toLocaleString('es-AR', { minimumFractionDigits: 0, maximumFractionDigits: 1 });
 }
 
-function _pendFundirCeldaSemanalHtml(info, desde, hasta) {
+function _pendFundirRangoFundicionesSemana(fecha) {
+  const desde = _pendFundirClaveSemanaISO(_fechaISO(fecha));
+  const [año, mes, dia] = desde.split('-').map(Number);
+  return { desde, hasta: _fechaISO(new Date(año, mes - 1, dia + 6)) };
+}
+
+function _pendFundirBotonFundiciones(necesarias, rango, alcance, texto = _pendFundirFmtNecesarias(necesarias)) {
+  const datos = {
+    ...rango, alcance, necesarias, modo: _pendFundirCalModo,
+    meses: _pendFundirCalData.meses, kgPorCampana: _pendFundirCampanaKg(),
+  };
+  const etiqueta = `Ver OT del cálculo · ${alcance} · ${_pendFundirFmtNecesarias(necesarias)} fundiciones`;
+  return `<button type="button" class="cal-fundiciones-num" data-fundiciones="${_pendFundirEsc(JSON.stringify(datos))}"
+    aria-label="${_pendFundirEsc(etiqueta)}" title="${_pendFundirEsc(etiqueta)}"
+    onclick="_pendFundirAbrirFundiciones(event, this)">${texto}</button>`;
+}
+
+function _pendFundirCeldaSemanalHtml(info, rango) {
   info = info || { necesarias: 0 };
   const verVencimiento = _pendFundirCalModo === 'vencimiento';
   const alerta = info.atrasado ? _pendFundirBotonAlerta(info, '&#9888;', 'cal-aviso-atraso', 'Ver motivo del atraso previsto') : '';
   const title = verVencimiento
     ? `Grupos de ${fmtKg(_pendFundirCampanaKg())} que vencen esta semana`
     : 'Fundiciones necesarias esta semana para que nada cruce su fecha de entrega sin fundirse';
-  return `<div class="cal-celda cal-sem-nec${info.atrasado ? ' cal-sem-nec-atrasada' : ''}" title="${title} · Del ${fmtFechaCorta(desde)} al ${fmtFechaCorta(hasta)}">${_pendFundirFmtNecesarias(info.necesarias)}${alerta}</div>`;
+  return `<div class="cal-celda cal-sem-nec${info.atrasado ? ' cal-sem-nec-atrasada' : ''}" title="${title} · Del ${fmtFechaCorta(rango.desde)} al ${fmtFechaCorta(rango.hasta)}">${_pendFundirBotonFundiciones(info.necesarias, rango, 'Fundiciones de la semana')}${alerta}</div>`;
 }
 
 function _pendFundirPlanDelMes(diasVisibles, porFecha, planSemanal) {
@@ -1293,7 +1325,7 @@ async function _pendFundirAbrirAlerta(event, boton) {
       <dt>Días hábiles en esa semana</dt><dd>${fmt(datos.diasHabiles)}</dd>
       <dt>Capacidad en esa semana</dt><dd>${fmtKg(datos.capacidad * datos.kgPorCampana)}</dd>
       <dt>Capacidad por campaña</dt><dd>${fmtKg(datos.kgPorCampana)}</dd></dl>
-      <p>La alerta usa un historial común de ${_PEND_FUNDIR_MESES_ALERTAS} meses.</p>`;
+      <p>Período seleccionado de ${fmt(datos.meses)} ${datos.meses === 1 ? 'mes' : 'meses'}.</p>`;
   } else {
     const fecha = !datos.inicioCasilla ? '' : datos.inicioCasilla === datos.finCasilla
       ? ' en la casilla del ' + fmtFechaCorta(datos.inicioCasilla)
@@ -1301,18 +1333,26 @@ async function _pendFundirAbrirAlerta(event, boton) {
     const alcance = datos.alcance ? ' (' + _pendFundirEsc(datos.alcance) + ')' : '';
     const fechas = datos.desde ? `<dt>Fechas previstas</dt><dd>${fmtFechaCorta(datos.desde)}${datos.hasta !== datos.desde ? ' al ' + fmtFechaCorta(datos.hasta) : ''}</dd>` : '';
     detalle = `<p>Hay ${fmt(datos.vencidas)} OT${alcance}${fecha} con fecha prevista anterior a hoy (${fmtFechaCorta(datos.hoy)}) que todavía están pendientes de fundir.</p>
-      ${datos.kg != null ? `<dl>${fechas}<dt>Kilos pendientes con peso cargado</dt><dd>${fmtKg(datos.kg)}</dd>${datos.sinPeso ? `<dt>OT sin peso cargado</dt><dd>${fmt(datos.sinPeso)}</dd>` : ''}</dl>` : ''}`;
+      ${datos.kg != null ? `<dl>${fechas}<dt>Kilos pendientes con peso cargado</dt><dd>${fmtKg(datos.kg)}</dd></dl>` : ''}`;
   }
-  dlg.innerHTML = `<div class="pend-fundir-alerta-contenido"><h3 id="pend-fundir-alerta-titulo">${titulo}</h3>${detalle}
+  dlg.innerHTML = `<div class="pend-fundir-alerta-contenido">
+    <div class="pend-fundir-alerta-encabezado">
+      <h3 id="pend-fundir-alerta-titulo">${titulo}</h3>
+      <button type="button" class="page-btn pend-fundir-imprimir" disabled>&#128438; Imprimir</button>
+    </div>
+    ${detalle}
     <h4>${datos.atrasado ? 'OT incluidas en la carga acumulada' : 'OT vencidas incluidas'}</h4>
     <div class="pend-fundir-alerta-lista" aria-live="polite">Cargando OT…</div>
     <form method="dialog"><button class="page-btn" autofocus>Cerrar</button></form></div>`;
   const lista = dlg.querySelector('.pend-fundir-alerta-lista');
+  const imprimir = dlg.querySelector('.pend-fundir-imprimir');
   if (!dlg.open) dlg.showModal();
   try {
     const filas = await _pendFundirFilasAlerta(datos);
     if (!lista.isConnected) return;
     lista.innerHTML = _pendFundirTablaDetalleHtml(filas, { esAlerta: true });
+    imprimir.disabled = !filas.length;
+    imprimir.addEventListener('click', () => _imprimirPendFundirFilas(titulo, filas, { esAlerta: true, detalle }));
   } catch (e) {
     lista.textContent = 'No se pudo cargar la lista de OT.';
   }
@@ -1323,7 +1363,7 @@ function _pendFundirAlertaVencida(vencidas, fechas, alcance, filtros = {}) {
   const [inicioCasilla, finCasilla = inicioCasilla] = Array.isArray(fechas) ? fechas : [fechas];
   return _pendFundirBotonAlerta(
     { vencidas, inicioCasilla, finCasilla, alcance, hoy: _fechaISO(new Date()),
-      meses: _pendFundirMeses, modo: _pendFundirCalModo, ...filtros },
+      meses: _pendFundirCalData.meses, modo: _pendFundirCalModo, ...filtros },
     '', 'cal-aviso-vencido', 'Ver por qué hay OT vencidas'
   );
 }
@@ -1346,7 +1386,7 @@ async function _pendFundirFilasAlerta(datos) {
     .map(r => ({ ...r, fecha_colada_sugerida: ciclo.fechaColada })));
   if (esDia && ciclos.length) return filtrarEtiqueta(programadas);
 
-  const params = { meses: inicioCasilla ? datos.meses : _PEND_FUNDIR_MESES_ALERTAS };
+  const params = { meses: datos.meses, por_calendario: true };
   if (esDia && !esSugerido) params.fecha = inicioCasilla;
   const filas = await api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS(params));
   const pendientes = filas.filter(r => campo(r) && fechaPrevista(r));
@@ -1365,17 +1405,16 @@ async function _pendFundirFilasAlerta(datos) {
   return filtrarEtiqueta(programadas.concat(sinColada));
 }
 
-function _pendFundirAlertasHtml(dias, plan) {
+function _pendFundirAlertasHtml(dias, plan, meses) {
   if (!dias) return '';
   const hoy = _fechaISO(new Date());
   const horizonte = _pendFundirHorizonteAlertas();
-  const vencidas = { hoy, vencidas: 0, kg: 0, sinPeso: 0, desde: '', hasta: '' };
+  const vencidas = { hoy, meses, vencidas: 0, kg: 0, desde: '', hasta: '' };
   for (const d of dias) {
     const ots = d.inicial.ots + d.programado.ots;
     if (d.fecha >= hoy || !ots) continue;
     vencidas.vencidas += ots;
     vencidas.kg += d.inicial.kg_pendientes + d.programado.kg_pendientes;
-    vencidas.sinPeso += (d.inicial.ots_sin_peso || 0) + (d.programado.ots_sin_peso || 0);
     if (!vencidas.desde || d.fecha < vencidas.desde) vencidas.desde = d.fecha;
     if (d.fecha > vencidas.hasta) vencidas.hasta = d.fecha;
   }
@@ -1520,10 +1559,15 @@ function _renderPendFundirCalendarioMensual(el) {
   let totalSemanas = 0;
   for (let i = 0; i < celdasArr.length; i += 7) {
     celdas += celdasArr.slice(i, i + 7).join('');
-    const info = planSemanal.get(_pendFundirClaveSemanaISO(_fechaISO(diasVisibles[i + 3])));
+    const rango = _pendFundirRangoFundicionesSemana(diasVisibles[i + 3]);
+    const info = planSemanal.get(rango.desde);
     totalSemanas += info?.necesarias || 0;
-    celdas += _pendFundirCeldaSemanalHtml(info, diasVisibles[i], diasVisibles[i + 6]);
+    celdas += _pendFundirCeldaSemanalHtml(info, rango);
   }
+  const rangoTotal = {
+    desde: _pendFundirRangoFundicionesSemana(diasVisibles[3]).desde,
+    hasta: _pendFundirRangoFundicionesSemana(diasVisibles.at(-4)).hasta,
+  };
 
   el.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:center;gap:14px;margin-bottom:10px">
@@ -1534,11 +1578,11 @@ function _renderPendFundirCalendarioMensual(el) {
       ${_pendFundirCalModoBtnsHtml()}
       ${_pendFundirCalImprimirBtnHtml()}
     </div>
-    ${_pendFundirAlertasHtml(_pendFundirCalData.diasAlertas, planSemanal)}
+    ${_pendFundirAlertasHtml(_pendFundirCalData.dias, planSemanal, _pendFundirCalData.meses)}
     <div class="cal-grid cal-header cal-grid-sem">${_pendFundirDiasSemanaOrdenadas().map(d => `<div class="cal-dow">${d}</div>`).join('')}<div class="cal-dow cal-dow-sem" title="${verVencimiento ? 'Grupos de ' + fmtKg(_pendFundirCampanaKg()) + ' que vencen esa semana' : 'Fundiciones necesarias esa semana'}">Fundiciones<br>por semana</div></div>
     <div class="cal-grid cal-grid-sem">${celdas}</div>
     <div class="cal-grid cal-grid-sem cal-total-semanas">
-      <span>Total de las semanas visibles</span><strong>${_pendFundirFmtNecesarias(totalSemanas)}</strong>
+      <span>Total de las semanas visibles</span><strong>${_pendFundirBotonFundiciones(totalSemanas, rangoTotal, 'Total de las semanas visibles')}</strong>
     </div>
     <div style="display:flex;gap:14px;font-size:10px;color:var(--muted);margin-top:6px;flex-wrap:wrap">
       <span><span style="color:var(--red);font-weight:700">N&uacute;mero</span> en rojo: fin de semana o feriado</span>
@@ -1652,9 +1696,13 @@ function _pendFundirSimularSemanas(bloques) {
   return bloques;
 }
 
+function _pendFundirColadasEnRango(desde, hasta) {
+  return (_pendFundirSecuenciaColadas || []).filter(c => c.fechaColada >= desde && c.fechaColada <= hasta);
+}
+
 function _pendFundirCargaSugerida(desde, hasta) {
-  const ciclos = (_pendFundirSecuenciaColadas || []).filter(c => c.fechaColada >= desde && c.fechaColada <= hasta);
-  return ciclos.reduce((kg, ciclo) => kg + ciclo.divisiones.reduce((s, div) => s + (div.kg || 0), 0), 0);
+  return _pendFundirColadasEnRango(desde, hasta)
+    .reduce((kg, ciclo) => kg + ciclo.divisiones.reduce((s, div) => s + (div.kg || 0), 0), 0);
 }
 
 // Demanda de fundición por día hábil. El saldo vencido entra en el primer
@@ -1687,8 +1735,8 @@ function _pendFundirClaveSemanaISO(fechaStr) {
 
 // Evalúa la capacidad acumulada por semana ISO desde hoy, incluso al cruzar
 // de mes o año. Cada vista muestra los avisos de ese mismo cálculo.
-function _pendFundirPlanSemanalHasta(hastaStr, dias = _pendFundirCalData?.diasAlertas) {
-  if (dias === null) return new Map();
+function _pendFundirPlanSemanalHasta(hastaStr, dias = _pendFundirCalData?.dias, meses = _pendFundirCalData?.meses) {
+  if (!dias) return new Map();
   const { hoyStr, kgPorFecha } = _pendFundirKgPorFechaYVencido(dias);
   const resultado = new Map();
   if (hastaStr < hoyStr) return resultado; // mes totalmente en el pasado -- nada que planificar
@@ -1705,7 +1753,7 @@ function _pendFundirPlanSemanalHasta(hastaStr, dias = _pendFundirCalData?.diasAl
     for (const [fecha, kg] of kgPorFecha) if (fecha >= desdeStr && fecha <= finSemana) kgFresco += kg;
     // Rango completo de la semana (lunes a domingo), no recortado a partir
     // de hoy -- ver el mismo comentario en _pendFundirCalAgruparAnual.
-    bloques.push({ clave: cursor, kgFresco, desde: cursor, hasta: finSemana });
+    bloques.push({ clave: cursor, kgFresco, desde: cursor, hasta: finSemana, meses });
     cursor = _fechaISO(new Date(y, m - 1, d + 7));
   }
   _pendFundirSimularSemanas(bloques);
@@ -1719,17 +1767,9 @@ function _pendFundirHorizonteAlertas() {
   return _fechaISO(fin);
 }
 
-// Para el banner "Trabajos atrasados" del Dashboard (pedido explícito del
-// usuario, además de la alerta dentro del calendario) -- fetch propio de
-// datos + feriados + horno kg + días de fundición, sin tocar el estado
-// global del calendario (_pendFundirCalData) que esta misma pantalla pueda
-// estar mostrando en su propia tarjeta de Pendiente de fundir. Mira los
-// próximos 60 días, suficiente para que una semana atrasada hoy se note
-// aunque el Dashboard se abra antes de que el calendario cargue nada.
-async function _pendFundirCargarBaseAlertas(calendario) {
+async function _pendFundirCargarConfiguracionAlertas() {
   const añoHoy = new Date().getFullYear();
-  const [data, horno, diasFundicion] = await Promise.all([
-    calendario || api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses: _PEND_FUNDIR_MESES_ALERTAS })),
+  const [horno, diasFundicion] = await Promise.all([
     api('/api/horno/kg'),
     api('/api/fundicion/dias_semana'),
     _pendFundirAsegurarFeriados(añoHoy),
@@ -1737,14 +1777,16 @@ async function _pendFundirCargarBaseAlertas(calendario) {
   ]);
   _pendFundirSetHornoKg(horno.kg);
   _pendFundirSetDiasFundicionSemana(diasFundicion.dias);
-  return data.dias;
 }
 
-async function _pendFundirCargarAlertas() {
+async function _pendFundirCargarAlertas(meses) {
   try {
-    const dias = await _pendFundirCargarBaseAlertas();
-    const plan = _pendFundirPlanSemanalHasta(_pendFundirHorizonteAlertas(), dias);
-    return _pendFundirAlertasHtml(dias, plan);
+    const [calendario] = await Promise.all([
+      api('/api/dashboard/pendiente_fundir/calendario?' + _pendFundirQS({ meses })),
+      _pendFundirCargarConfiguracionAlertas(),
+    ]);
+    const plan = _pendFundirPlanSemanalHasta(_pendFundirHorizonteAlertas(), calendario.dias, meses);
+    return _pendFundirAlertasHtml(calendario.dias, plan, meses);
   } catch (e) { return ''; }
 }
 
@@ -1771,9 +1813,10 @@ function _pendFundirCalAgruparAnual(año, planSemanal) {
     for (let i = 0; i < fechas.length; i += 7) {
       const desde = fechas[i];
       const hasta = fechas[i + 6];
-      const info = plan.get(_pendFundirClaveSemanaISO(_fechaISO(fechas[i + 3])));
+      const rangoFundiciones = _pendFundirRangoFundicionesSemana(fechas[i + 3]);
+      const info = plan.get(rangoFundiciones.desde);
       const sem = {
-        desde, hasta,
+        desde, hasta, rangoFundiciones,
         inicial: _pendFundirCalNormSeg(), programado: _pendFundirCalNormSeg(),
         fundido: _pendFundirCalNormSeg(), entregado: _pendFundirCalNormSeg(),
         alerta: info?.atrasado ? info : null,
@@ -1797,6 +1840,7 @@ function _pendFundirCalAgruparAnual(año, planSemanal) {
     const ultimaFecha = _fechaISO(new Date(año, mes + 1, 0));
     return {
       semanas,
+      rangoFundiciones: { desde: primeraFecha, hasta: ultimaFecha },
       vencido: semanas.some(sem => sem.vencido),
       alerta: semanas.find(sem => sem.alerta)?.alerta,
       totalNecesarias: (verVencimiento ? kgMes : _pendFundirCargaSugerida(primeraFecha, ultimaFecha)) / tam,
@@ -1822,7 +1866,7 @@ function _renderPendFundirCalendarioAnual(el) {
     const tieneDatos = mesInfo.alerta || mesInfo.semanas.some(sem => sem.inicial.ots || sem.programado.ots || sem.fundido.ots || sem.entregado.ots) || mesInfo.totalNecesarias > 0;
     const filas = mesInfo.semanas.map((sem) => {
       const fechas = [_fechaISO(sem.desde), _fechaISO(sem.hasta)];
-      const necCelda = `<b>${_pendFundirFmtNecesarias(sem.necesarias)}</b>`
+      const necCelda = _pendFundirBotonFundiciones(sem.necesarias, sem.rangoFundiciones, 'Fundiciones de la semana')
         + (sem.alerta ? _pendFundirBotonAlerta(sem.alerta, '&#9888;', 'cal-aviso-atraso', 'Ver motivo del atraso previsto') : '');
       return `<tr class="${sem.vencido ? 'cal-semana-vencida' : ''}${sem.alerta ? ' cal-semana-atrasada' : ''}">
         <td class="cal-mes-td-sem">${_pendFundirRangoSemanaHtml(sem)}</td>
@@ -1838,7 +1882,10 @@ function _renderPendFundirCalendarioAnual(el) {
       <thead><tr><th>Sem.</th><th>Inicial</th><th>Programado</th>${verVencimiento ? '<th>Fundido</th><th>Entregadas</th>' : ''}<th>Fundiciones por semana</th></tr></thead>
       <tbody>${filas}</tbody>
       ${mesInfo.totalNecesarias > 0 ? `<tfoot><tr class="cal-mes-total">
-        <td colspan="${verVencimiento ? 6 : 4}" title="Cuenta únicamente los días de este mes">Total de ${nombre.toLowerCase()} · ${_pendFundirFmtNecesarias(mesInfo.totalNecesarias)} fundiciones</td>
+        <td colspan="${verVencimiento ? 6 : 4}" title="Cuenta únicamente los días de este mes">${_pendFundirBotonFundiciones(
+          mesInfo.totalNecesarias, mesInfo.rangoFundiciones, 'Total de ' + nombre.toLowerCase(),
+          `Total de ${nombre.toLowerCase()} · ${_pendFundirFmtNecesarias(mesInfo.totalNecesarias)} fundiciones`
+        )}</td>
       </tr></tfoot>` : ''}
     </table>` : '<div class="cal-mes-vacio">&mdash;</div>';
     return `<div class="cal-mes-celda${mesInfo.vencido ? ' cal-vencida' : ''}" onclick="_pendFundirCalIrAMes(${i})">
@@ -1856,7 +1903,7 @@ function _renderPendFundirCalendarioAnual(el) {
       ${_pendFundirCalModoBtnsHtml()}
       ${_pendFundirCalImprimirBtnHtml()}
     </div>
-    ${_pendFundirAlertasHtml(_pendFundirCalData.diasAlertas, plan)}
+    ${_pendFundirAlertasHtml(_pendFundirCalData.dias, plan, _pendFundirCalData.meses)}
     <div class="cal-anual-grid">${celdas}</div>
     <div style="font-size:10px;color:var(--muted);margin-top:6px">${verVencimiento
       ? `La columna "Fundiciones" dice cu&aacute;ntos grupos de ${fmtKg(_pendFundirCampanaKg())} vencen esa semana (kg que vence / ${fmtKg(_pendFundirCampanaKg())}, sin redondear).`
@@ -1898,18 +1945,22 @@ function _pendFundirFilaComoDetalle(parte) {
   };
 }
 
-function _pendFundirFilasColada(ciclo) {
+function _pendFundirFilasColadas(ciclos) {
   const filas = new Map();
-  for (const parte of _pendFundirMovimientosEfectivos([ciclo])) {
-    const fila = filas.get(parte.otId);
-    if (fila) {
-      fila.pendientes += parte.piezas;
-      fila.kg_pendientes += parte.kg;
-    } else {
-      filas.set(parte.otId, _pendFundirFilaComoDetalle(parte));
+  for (const parte of _pendFundirMovimientosEfectivos(ciclos)) {
+    if (!filas.has(parte.otId)) {
+      filas.set(parte.otId, { ..._pendFundirFilaComoDetalle(parte), pendientes: 0, kg_pendientes: 0, fechas_colada_sugerida: [] });
     }
+    const fila = filas.get(parte.otId);
+    fila.pendientes += parte.piezas;
+    fila.kg_pendientes += parte.kg;
+    if (!fila.fechas_colada_sugerida.includes(parte.fechaDestino)) fila.fechas_colada_sugerida.push(parte.fechaDestino);
   }
   return [...filas.values()];
+}
+
+function _pendFundirFilasColada(ciclo) {
+  return _pendFundirFilasColadas([ciclo]);
 }
 
 function _pendFundirCalAbrirDiaSugerido(fechaStr) {
@@ -1917,6 +1968,25 @@ function _pendFundirCalAbrirDiaSugerido(fechaStr) {
   if (!ciclo) return;
   const [y, m, d] = fechaStr.split('-');
   return _abrirPendFundirDetalle(`Sugerido para fundir — ${d}/${m}/${y}`, { filas: _pendFundirFilasColada(ciclo) });
+}
+
+function _pendFundirAbrirFundiciones(event, boton) {
+  event.stopPropagation();
+  const { desde, hasta, alcance, necesarias, modo, meses, kgPorCampana } = JSON.parse(boton.dataset.fundiciones);
+  const titulo = `${alcance} · ${fmtFechaCorta(desde)} al ${fmtFechaCorta(hasta)}`;
+  const resumen = `${_pendFundirFmtNecesarias(necesarias)} fundiciones · ${fmtKg(necesarias * kgPorCampana)} ÷ ${fmtKg(kgPorCampana)} por fundición`;
+  if (modo === 'sugerido') {
+    return _abrirPendFundirDetalle(titulo, { resumen, filas: _pendFundirFilasColadas(_pendFundirColadasEnRango(desde, hasta)) });
+  }
+  return _abrirPendFundirDetalle(titulo, {
+    resumen,
+    cargarFilas: async () => {
+      const filas = await api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({
+        meses, por_calendario: true, fecha_desde: desde, fecha_hasta: hasta,
+      }));
+      return filas.filter(r => _pendFundirCampoDeEstado((r.estado || '').toUpperCase()));
+    },
+  });
 }
 
 // Un segmento como pill solida (fondo de color, texto blanco) para la hoja
@@ -2054,24 +2124,30 @@ ${cuerpo}
 // dos por separado -- tenerlas aparte confundía más de lo que aclaraba.
 let _pendFundirDetalleRows = [];
 let _pendFundirDetalleTitulo = 'OTs';
+let _pendFundirDetalleResumen = '';
+let _pendFundirDetalleVersion = 0;
 // 'detalle' (clic en una barra o un día -- columnas de kg/$/pendientes) |
 // 'trabadas' (olvidadas + ocultas combinado, sin esas columnas) -- decide
 // qué hace _pendFundirOcultarOT/_pendFundirRestaurarOT al terminar.
 let _pendFundirModalTipo = 'detalle';
 
 async function _abrirPendFundirDetalle(titulo, filtros) {
+  const { filas, fechaEntregadas, cargarFilas, resumen = '', ...filtrosBackend } = filtros;
+  const version = ++_pendFundirDetalleVersion;
   const modal = $id('pend-fundir-detalle-modal');
   const body = $id('pend-fundir-detalle-modal-body');
   const tituloEl = $id('pend-fundir-detalle-titulo');
   const imprimirBtn = $id('pend-fundir-detalle-imprimir');
   _pendFundirDetalleTitulo = titulo || 'OTs';
+  _pendFundirDetalleResumen = resumen;
+  _pendFundirDetalleRows = [];
   _pendFundirModalTipo = 'detalle';
   if (tituloEl) tituloEl.textContent = titulo;
-  if (imprimirBtn) imprimirBtn.style.display = '';
+  if (imprimirBtn) imprimirBtn.disabled = true;
   if (modal) modal.classList.add('open');
 
-  if (filtros.filas) {
-    _pendFundirDetalleRows = filtros.filas;
+  if (filas) {
+    _pendFundirDetalleRows = filas;
     _renderPendFundirDetalle();
     return;
   }
@@ -2087,11 +2163,12 @@ async function _abrirPendFundirDetalle(titulo, filtros) {
   // -- "los fundidos no es necesario correrlos") así que de esas fechas
   // extra solo suman Inicial/Programado, nunca Fundido -- si no, la lista
   // traía más Fundido del que la celda en pantalla realmente agrega.
-  const { fechaEntregadas, ...filtrosBackend } = filtros;
   const esSugerido = _pendFundirCalModo !== 'vencimiento';
   let rows;
   try {
-    if (Array.isArray(filtrosBackend.fecha)) {
+    if (cargarFilas) {
+      rows = await cargarFilas();
+    } else if (Array.isArray(filtrosBackend.fecha)) {
       const { fecha: fechas, ...resto } = filtrosBackend;
       const entregadas = fechaEntregadas
         ? api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({
@@ -2108,7 +2185,11 @@ async function _abrirPendFundirDetalle(titulo, filtros) {
     } else {
       rows = await api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({ meses: _pendFundirMeses, ...filtrosBackend }));
     }
-  } catch (e) { if (body) body.innerHTML = '<div class="empty">No se pudo cargar</div>'; return; }
+  } catch (e) {
+    if (body && version === _pendFundirDetalleVersion) body.innerHTML = '<div class="empty">No se pudo cargar</div>';
+    return;
+  }
+  if (version !== _pendFundirDetalleVersion) return;
 
   // Lo que la secuencia de coladas sugeridas ya se llevó de este día a su
   // propio día de colada (ver _pendFundirMoverPorFechaEfectiva, que ya le
@@ -2124,7 +2205,7 @@ async function _abrirPendFundirDetalle(titulo, filtros) {
   // el total literal sin ninguna resta, le sacaba de la lista justo las OT
   // "Programado" que la secuencia real ya asignó a algún día de colada,
   // aunque en este modo nunca se "movieron" de su fecha de vencimiento.
-  if (filtros.fecha && esSugerido) {
+  if (filtrosBackend.fecha && esSugerido) {
     const idsMovidas = _pendFundirOtIdsClaimedPorSecuencia();
     rows = rows.filter(r => (r.estado || '').toUpperCase() !== 'F' && !idsMovidas.has(r.ot_id));
   }
@@ -2161,16 +2242,33 @@ function _pendFundirEstadoTagHtml(codigo, label) {
   return `<span class="tag" style="background:${color}22;color:${color};border:1px solid ${color}55">${_pendFundirEsc(label || codigo || '—')}</span>`;
 }
 
+function _pendFundirProgramadaSinPendientes(ot) {
+  return !ot.entregada && (ot.estado || '').toUpperCase() === 'P' && ot.pendientes === 0;
+}
+
+function _pendFundirResumenDetalleHtml() {
+  return _pendFundirDetalleResumen
+    ? `<div class="pend-fundir-resumen-fundiciones">${_pendFundirEsc(_pendFundirDetalleResumen)}</div>`
+    : '';
+}
+
 function _renderPendFundirDetalle() {
   const body = $id('pend-fundir-detalle-modal-body');
   if (!body) return;
   const rows = _pendFundirDetalleRows;
-  if (!rows.length) { body.innerHTML = '<div class="empty">Sin OTs</div>'; return; }
+  const imprimirBtn = $id('pend-fundir-detalle-imprimir');
+  if (imprimirBtn) imprimirBtn.disabled = !rows.length;
+  const resumen = _pendFundirResumenDetalleHtml();
+  if (!rows.length) {
+    body.innerHTML = resumen + '<div class="empty">Sin OTs</div>';
+    return;
+  }
 
   const totalPz = rows.reduce((s, r) => s + (r.pendientes || 0), 0);
   const totalKg = rows.reduce((s, r) => s + (r.kg_pendientes || 0), 0);
   const totalPesos = rows.reduce((s, r) => s + (r.pesos_pendientes || 0), 0);
   body.innerHTML = `
+    ${resumen}
     <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
       ${fmt(rows.length)} OT${rows.length !== 1 ? 's' : ''} &middot; ${fmt(totalPz)} piezas &middot; ${fmtKg(totalKg)} &middot; ${fmtPesos(totalPesos)}
     </div>
@@ -2181,9 +2279,24 @@ function _renderPendFundirDetalle() {
     ${_pendFundirTablaDetalleHtml(rows)}`;
 }
 
+function _pendFundirAvisoListaSinPeso(rows) {
+  const cantidad = new Set(rows.filter(r => r.sin_peso).map(r => r.ot_id)).size;
+  if (!cantidad) return '';
+  return `<div class="pend-fundir-alerta-sin-peso" role="status"><span aria-hidden="true">&#9888;</span> ${fmt(cantidad)} OT sin peso cargado</div>`;
+}
+
+function _pendFundirEtiquetaSinPeso() {
+  return '<span class="pend-fundir-aviso-sin-peso" title="Peso unitario sin cargar"><span aria-hidden="true">&#9888;</span> Sin peso</span>';
+}
+
+function _pendFundirFechasColadaHtml(ot) {
+  const fechas = ot.fechas_colada_sugerida || (ot.fecha_colada_sugerida ? [ot.fecha_colada_sugerida] : []);
+  return fechas.map(fecha => _pendFundirEsc(fmtFechaCorta(fecha))).join('<br>');
+}
+
 function _pendFundirTablaDetalleHtml(rows, { esAlerta = false } = {}) {
   if (!rows.length) return '<div class="empty">Sin OT para esta alerta.</div>';
-  const mostrarColada = rows.some(r => r.fecha_colada_sugerida);
+  const mostrarColada = rows.some(r => r.fechas_colada_sugerida?.length || r.fecha_colada_sugerida);
   const hayEntregadas = rows.some(r => r.entregada);
   const mostrarEstado = esAlerta || hayEntregadas || new Set(rows.map(r => r.estado)).size > 1;
   // Solo Inicial/Programado se pueden ocultar (misma regla que valida el
@@ -2191,6 +2304,7 @@ function _pendFundirTablaDetalleHtml(rows, { esAlerta = false } = {}) {
   const puedeOcultar = r => !r.entregada && (r.estado === 'I' || r.estado === 'P');
 
   return `
+    ${_pendFundirAvisoListaSinPeso(rows)}
     <div class="tbl-wrap pend-fundir-tabla-ot">
       <table>
         <thead><tr>
@@ -2200,8 +2314,10 @@ function _pendFundirTablaDetalleHtml(rows, { esAlerta = false } = {}) {
         </tr></thead>
         <tbody>${rows.map(r => {
           const marca = _pendFundirMarcaVencimientoOT(r);
+          const clases = esAlerta ? [] : ['tr-link'];
+          if (_pendFundirProgramadaSinPendientes(r)) clases.push('prod-ok');
           return `
-          <tr${esAlerta ? '' : ` class="tr-link" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${Number(r.ot_id)})"`}>
+          <tr${clases.length ? ` class="${clases.join(' ')}"` : ''}${esAlerta ? '' : ` onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${Number(r.ot_id)})"`}>
             <td class="pend-fundir-td-ot${marca === 'vencida' ? ' pend-fundir-td-vencida' : marca === 'por-vencer' ? ' pend-fundir-ot-por-vencer' : ''}"><code style="color:${_OT_COLOR_LETRA[r.estado] || 'var(--accent)'}">${_pendFundirEsc(String(r.ot_id).padStart(6, '0'))}</code></td>
             ${mostrarEstado ? `<td>${_pendFundirEstadoTagHtml(r.entregada ? 'K' : r.estado, r.estado_label)}</td>` : ''}
             <td>${_pendFundirEsc(r.nombrepieza || '—')}</td>
@@ -2209,11 +2325,11 @@ function _pendFundirTablaDetalleHtml(rows, { esAlerta = false } = {}) {
             <td>${_pendFundirEsc(r.cliente_nombre || '—')}${r.codigo_cliente === 'BA3' ? ' <span style="color:#7cc0f8;font-size:10px;font-weight:700">&#9679; Batiplane</span>' : ''}<div style="font-size:11px;color:var(--muted)">${_pendFundirEsc(r.codigo_cliente || '')}</div></td>
             <td style="text-align:right">${fmt(r.pendientes)}</td>
             <td style="text-align:right">${r.sin_peso
-              ? '<span class="pend-fundir-aviso-sin-peso" title="Peso unitario sin cargar">Sin peso</span>'
+              ? _pendFundirEtiquetaSinPeso()
               : r.kg_pendientes != null ? fmtKg(r.kg_pendientes) : '—'}</td>
             ${esAlerta ? '' : `<td style="text-align:right">${r.pesos_pendientes != null ? fmtPesos(r.pesos_pendientes) : '—'}</td>`}
             <td class="pend-fundir-detalle-fecha" style="font-size:11px;color:var(--muted)">${fmtFechaCorta(r.fechaprevista)}</td>
-            ${mostrarColada ? `<td class="pend-fundir-detalle-fecha">${fmtFechaCorta(r.fecha_colada_sugerida)}</td>` : ''}
+            ${mostrarColada ? `<td class="pend-fundir-detalle-fecha">${_pendFundirFechasColadaHtml(r)}</td>` : ''}
             ${esAlerta ? '' : `<td style="text-align:right">${puedeOcultar(r)
               ? `<span onclick="event.stopPropagation();_pendFundirOcultarOT(${r.ot_id})" style="cursor:pointer;color:#e74c3c;font-weight:700;font-size:14px" title="Ocultar (OT trabada en Programado, corregir en Access)">&#10005;</span>`
               : ''}</td>`}
@@ -2231,13 +2347,7 @@ function _pendFundirTablaDetalleHtml(rows, { esAlerta = false } = {}) {
 // porque togglePendFundirCal la reusa como cache si ya existe.
 function _pendFundirRefrescarVista() {
   if (!_pendFundirIds) return;
-  _renderPendienteFundirChart(_pendFundirIds.canvasId, _pendFundirIds.subtitleId, _pendFundirMeses).then(() => {
-    if (!_pendFundirCalMode) return;
-    _pendFundirCalData = null;
-    _pendFundirCargarCalendario(_pendFundirMeses)
-      .then(d => { _pendFundirCalData = d; _renderPendFundirCalendario(_pendFundirIds.canvasId); })
-      .catch(() => {});
-  });
+  _renderPendienteFundirChart(_pendFundirIds.canvasId, _pendFundirIds.subtitleId, _pendFundirMeses, true);
 }
 
 // Ocultar/restaurar reusan exactamente el mecanismo de Cargar moldeo
@@ -2302,52 +2412,63 @@ function _cantidadPedidoProducidaHtml(pedido, producida) {
 function _renderPendFundirTrabadas() {
   const body = $id('pend-fundir-detalle-modal-body');
   if (!body) return;
+  const imprimirBtn = $id('pend-fundir-detalle-imprimir');
+  if (imprimirBtn) imprimirBtn.disabled = !_pendFundirOlvidadasRows.length && !_pendFundirOcultasRows.length;
+  body.innerHTML = _pendFundirTrabadasHtml();
+}
+
+function _pendFundirTrabadasHtml(imprimir = false) {
   const olv = _pendFundirOlvidadasRows;
   const oc  = _pendFundirOcultasRows;
+  const columnaAccion = imprimir ? '' : '<th></th>';
 
   const filasOlv = olv.length ? olv.map(r => `
-    <tr class="tr-link" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${r.ot_id})">
-      <td class="pend-fundir-td-vencida"><code style="color:var(--accent)">${String(r.ot_id).padStart(6, '0')}</code></td>
-      <td>${r.nombrepieza || '—'}</td>
-      <td>${r.cliente_nombre || '—'}</td>
-      <td style="font-size:11px;color:var(--muted)">${fmtFechaCorta(r.fechaprevista)}</td>
-      <td style="text-align:right"><span onclick="event.stopPropagation();_pendFundirOcultarOT(${r.ot_id})" style="cursor:pointer;color:#e74c3c;font-weight:700;font-size:14px" title="Ocultar (OT trabada en Programado, corregir en Access)">&#10005;</span></td>
-    </tr>`).join('') : '<tr><td colspan="5" class="empty">Ninguna -- no hay OT Programadas hace más de un mes.</td></tr>';
+    <tr${imprimir ? '' : ` class="tr-link" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${Number(r.ot_id)})"`}>
+      <td class="pend-fundir-td-vencida"><code style="color:var(--accent)">${_pendFundirEsc(String(r.ot_id).padStart(6, '0'))}</code></td>
+      <td>${_pendFundirEsc(r.nombrepieza || '—')}${r.sin_peso ? ' ' + _pendFundirEtiquetaSinPeso() : ''}</td>
+      <td>${_pendFundirEsc(r.cliente_nombre || '—')}</td>
+      <td style="font-size:11px;color:var(--muted)">${_pendFundirEsc(fmtFechaCorta(r.fechaprevista))}</td>
+      ${imprimir ? '' : `<td style="text-align:right"><span onclick="event.stopPropagation();_pendFundirOcultarOT(${Number(r.ot_id)})" style="cursor:pointer;color:#e74c3c;font-weight:700;font-size:14px" title="Ocultar (OT trabada en Programado, corregir en Access)">&#10005;</span></td>`}
+    </tr>`).join('') : `<tr><td colspan="${imprimir ? 4 : 5}" class="empty">Sin OT programadas hace más de un mes.</td></tr>`;
 
   const filasOc = oc.length ? oc.map(o => `
     <tr>
-      <td><code style="color:var(--accent);cursor:pointer" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${o.trabajo_id})">${String(o.trabajo_id).padStart(6, '0')}</code></td>
-      <td>${o.nombrepieza || '—'}</td>
-      <td>${o.cliente_nombre || '—'}</td>
+      <td><code${imprimir ? '' : ` style="color:var(--accent);cursor:pointer" onclick="closePendFundirDetalleModal();_pendFundirIrATrabajo(${Number(o.trabajo_id)})"`}>${_pendFundirEsc(String(o.trabajo_id).padStart(6, '0'))}</code></td>
+      <td>${_pendFundirEsc(o.nombrepieza || '—')}</td>
+      <td>${_pendFundirEsc(o.cliente_nombre || '—')}</td>
       <td style="text-align:right;font-weight:600;white-space:nowrap">${_cantidadPedidoProducidaHtml(o.cantidadpedida, o.cantidad_producida_cadena)}</td>
-      <td style="font-size:11px;color:var(--muted)">${fmtFechaCorta(o.oculto_en)}</td>
-      <td style="font-size:11px;color:var(--muted)">${o.oculto_por_nombre || (o.oculto_por_legajo != null ? 'Legajo ' + o.oculto_por_legajo : '—')}</td>
-      <td style="text-align:right"><button class="page-btn" style="font-size:11px;padding:3px 8px" onclick="_pendFundirRestaurarOT(${o.trabajo_id})" title="Volver a mostrar">&#8635; Volver a mostrar</button></td>
-    </tr>`).join('') : '<tr><td colspan="7" class="empty">Ninguna OT oculta.</td></tr>';
+      <td style="font-size:11px;color:var(--muted)">${_pendFundirEsc(fmtFechaCorta(o.oculto_en))}</td>
+      <td style="font-size:11px;color:var(--muted)">${_pendFundirEsc(o.oculto_por_nombre || (o.oculto_por_legajo != null ? 'Legajo ' + o.oculto_por_legajo : '—'))}</td>
+      ${imprimir ? '' : `<td style="text-align:right"><button class="page-btn" style="font-size:11px;padding:3px 8px" onclick="_pendFundirRestaurarOT(${Number(o.trabajo_id)})" title="Volver a mostrar">&#8635; Volver a mostrar</button></td>`}
+    </tr>`).join('') : `<tr><td colspan="${imprimir ? 6 : 7}" class="empty">Ninguna OT oculta.</td></tr>`;
 
-  body.innerHTML = `
-    <div style="font-size:11px;color:var(--muted);margin-bottom:14px">Mismo mecanismo que "Ver OT ocultas" en Cargar moldeo: es un parche local para OT trabadas en Programado -- no toca Access, y ocultar/restaurar acá se ve reflejado ahí también.</div>
+  return `
+    ${imprimir ? '' : '<div style="font-size:11px;color:var(--muted);margin-bottom:14px">Mismo mecanismo que "Ver OT ocultas" en Cargar moldeo: es un parche local para OT trabadas en Programado -- no toca Access, y ocultar/restaurar acá se ve reflejado ahí también.</div>'}
     <div style="font-weight:600;font-size:13px;margin-bottom:8px">Olvidadas &mdash; Programadas hace m&aacute;s de 1 mes, candidatas a ocultar (${olv.length})</div>
+    ${_pendFundirAvisoListaSinPeso(olv)}
     <div class="tbl-wrap" style="margin-bottom:20px"><table>
-      <thead><tr><th>OT</th><th>Pieza</th><th>Cliente</th><th>Prevista</th><th></th></tr></thead>
+      <thead><tr><th>OT</th><th>Pieza</th><th>Cliente</th><th>Prevista</th>${columnaAccion}</tr></thead>
       <tbody>${filasOlv}</tbody>
     </table></div>
     <div style="font-weight:600;font-size:13px;margin-bottom:8px">Ya ocultas (${oc.length})</div>
     <div class="tbl-wrap"><table>
-      <thead><tr><th>OT</th><th>Pieza</th><th>Cliente</th><th style="text-align:right">Cant. pedido / producida</th><th>Oculta desde</th><th>Por</th><th></th></tr></thead>
+      <thead><tr><th>OT</th><th>Pieza</th><th>Cliente</th><th style="text-align:right">Cant. pedido / producida</th><th>Oculta desde</th><th>Por</th>${columnaAccion}</tr></thead>
       <tbody>${filasOc}</tbody>
     </table></div>`;
 }
 
 async function _abrirPendFundirTrabadasModal() {
+  const version = ++_pendFundirDetalleVersion;
   const modal = $id('pend-fundir-detalle-modal');
   const body = $id('pend-fundir-detalle-modal-body');
   const tituloEl = $id('pend-fundir-detalle-titulo');
   const imprimirBtn = $id('pend-fundir-detalle-imprimir');
   _pendFundirDetalleTitulo = 'OT ocultas';
   _pendFundirModalTipo = 'trabadas';
+  _pendFundirOlvidadasRows = [];
+  _pendFundirOcultasRows = [];
   if (tituloEl) tituloEl.textContent = 'OT ocultas';
-  if (imprimirBtn) imprimirBtn.style.display = 'none'; // formato distinto al de /detalle, no comparte columnas
+  if (imprimirBtn) imprimirBtn.disabled = true;
   if (modal) modal.classList.add('open');
   if (body) body.innerHTML = '<div class="loading">Cargando...</div>';
 
@@ -2357,7 +2478,11 @@ async function _abrirPendFundirTrabadasModal() {
       api('/api/dashboard/pendiente_fundir/detalle?' + _pendFundirQS({ meses: 60, olvidadas: true })),
       api('/api/trabajos_ocultos'),
     ]);
-  } catch (e) { if (body) body.innerHTML = '<div class="empty">No se pudo cargar</div>'; return; }
+  } catch (e) {
+    if (body && version === _pendFundirDetalleVersion) body.innerHTML = '<div class="empty">No se pudo cargar</div>';
+    return;
+  }
+  if (version !== _pendFundirDetalleVersion) return;
 
   _pendFundirOlvidadasRows = olvidadas;
   _pendFundirOcultasRows = ocultas;
@@ -2365,46 +2490,75 @@ async function _abrirPendFundirTrabadasModal() {
 }
 
 function _imprimirPendFundirDetalle() {
-  const rows = _pendFundirDetalleRows;
+  if (_pendFundirModalTipo === 'trabadas') {
+    if (_pendFundirOlvidadasRows.length || _pendFundirOcultasRows.length) {
+      _imprimirPendFundirDocumento(_pendFundirDetalleTitulo, _pendFundirTrabadasHtml(true));
+    }
+    return;
+  }
+  _imprimirPendFundirFilas(_pendFundirDetalleTitulo, _pendFundirDetalleRows, { detalle: _pendFundirResumenDetalleHtml() });
+}
+
+function _imprimirPendFundirFilas(titulo, rows, { esAlerta = false, detalle = '' } = {}) {
   if (!rows.length) return;
-  const now = fmtFechaHora(new Date(), true);
+  const mostrarColada = rows.some(r => r.fechas_colada_sugerida?.length || r.fecha_colada_sugerida);
   const totalPz = rows.reduce((s, r) => s + (r.pendientes || 0), 0);
   const totalKg = rows.reduce((s, r) => s + (r.kg_pendientes || 0), 0);
   const totalPesos = rows.reduce((s, r) => s + (r.pesos_pendientes || 0), 0);
   const cuerpo = rows.map(r => `
-    <tr>
-      <td><strong>${String(r.ot_id).padStart(6, '0')}</strong></td>
-      <td>${r.estado_label || r.estado || '—'}</td>
-      <td>${r.nombrepieza || '—'}<div class="sub">${r.codigo_pieza || ''}</div></td>
-      <td>${r.codigo_material || '—'}</td>
-      <td>${r.cliente_nombre || '—'}<div class="sub">${r.codigo_cliente || ''}</div></td>
+    <tr${_pendFundirProgramadaSinPendientes(r) ? ' class="prod-ok"' : ''}>
+      <td><strong>${_pendFundirEsc(String(r.ot_id).padStart(6, '0'))}</strong></td>
+      <td>${_pendFundirEsc(r.estado_label || r.estado || '—')}</td>
+      <td>${_pendFundirEsc(r.nombrepieza || '—')}<div class="sub">${_pendFundirEsc(r.codigo_pieza || '')}</div></td>
+      <td>${_pendFundirEsc(r.codigo_material || '—')}</td>
+      <td>${_pendFundirEsc(r.cliente_nombre || '—')}<div class="sub">${_pendFundirEsc(r.codigo_cliente || '')}</div></td>
       <td class="num">${fmt(r.pendientes)}</td>
-      <td class="num">${r.kg_pendientes != null ? fmtKg(r.kg_pendientes) : '—'}</td>
-      <td class="num">${r.pesos_pendientes != null ? fmtPesos(r.pesos_pendientes) : '—'}</td>
-      <td>${fmtFechaCorta(r.fechaprevista)}</td>
+      <td class="num">${r.sin_peso ? _pendFundirEtiquetaSinPeso() : r.kg_pendientes != null ? fmtKg(r.kg_pendientes) : '—'}</td>
+      ${esAlerta ? '' : `<td class="num">${r.pesos_pendientes != null ? fmtPesos(r.pesos_pendientes) : '—'}</td>`}
+      <td>${_pendFundirEsc(fmtFechaCorta(r.fechaprevista))}</td>
+      ${mostrarColada ? `<td>${_pendFundirFechasColadaHtml(r)}</td>` : ''}
       <td class="obs"></td>
     </tr>`).join('');
+  _imprimirPendFundirDocumento(titulo, `
+    ${detalle}
+    <div class="resumen">${fmt(rows.length)} OT · ${fmt(totalPz)} piezas · ${fmtKg(totalKg)}${esAlerta ? '' : ' · ' + fmtPesos(totalPesos)}</div>
+    ${_pendFundirAvisoListaSinPeso(rows)}
+    <table><thead><tr>
+      <th>OT</th><th>Estado</th><th>Pieza</th><th>Material</th><th>Cliente</th>
+      <th>${rows.some(r => r.entregada) ? 'Piezas' : 'Pend.'}</th><th>Kg</th>${esAlerta ? '' : '<th>$</th>'}
+      <th>Vencimiento</th>${mostrarColada ? '<th>Colada sugerida</th>' : ''}<th>Observaciones</th>
+    </tr></thead><tbody>${cuerpo}</tbody></table>`);
+}
 
+function _imprimirPendFundirDocumento(titulo, contenido) {
+  const tituloSeguro = _pendFundirEsc(titulo);
   const w = window.open('', '_blank', 'width=1100,height=760,scrollbars=yes');
   if (!w) { alert('Permití ventanas emergentes para imprimir.'); return; }
   w.document.open();
   w.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
-<title>${_pendFundirDetalleTitulo}</title><style>
+<title>${tituloSeguro}</title><style>
+:root{--muted:#555;--accent:#222;--green:#222}
 *{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#111;padding:18px;font-size:10px}
 h1{font-size:17px;margin:0 0 4px}.resumen{color:#555;margin-bottom:14px}
+.pend-fundir-resumen-fundiciones{font-weight:700;margin-bottom:8px}
+dl{display:grid;grid-template-columns:max-content auto;gap:2px 10px;margin:8px 0}dd{margin:0}
 table{width:100%;border-collapse:collapse}th{background:#eee;text-align:left;font-size:9px;text-transform:uppercase}
 th,td{border:1px solid #ccc;padding:5px;vertical-align:top}.num{text-align:right;white-space:nowrap}.sub{font-size:8px;color:#666;margin-top:2px}.obs{min-width:90px}
-@media print{body{padding:0}@page{size:A4 landscape;margin:10mm}}
+.prod-ok{background-image:repeating-linear-gradient(45deg,transparent,transparent 7px,rgba(60,200,60,.28) 7px,rgba(60,200,60,.28) 14px);print-color-adjust:exact;-webkit-print-color-adjust:exact}
+.pend-fundir-alerta-sin-peso{background:#fff5cf;border-left:3px solid #d49b0a;padding:6px 8px;margin-bottom:8px;font-weight:700;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+.pend-fundir-aviso-sin-peso{color:#624700;font-weight:700;white-space:nowrap}
+@page{size:A4 landscape;margin:10mm}
+@media print{body{padding:0}thead{display:table-header-group}tr{break-inside:avoid;page-break-inside:avoid}}
 </style></head><body>
-<h1>${_pendFundirDetalleTitulo}</h1>
-<div class="resumen">Impreso: ${now} · ${fmt(rows.length)} OTs · ${fmt(totalPz)} piezas · ${fmtKg(totalKg)} · ${fmtPesos(totalPesos)}</div>
-<table><thead><tr><th>OT</th><th>Estado</th><th>Pieza</th><th>Material</th><th>Cliente</th><th>${rows.some(r => r.entregada) ? 'Piezas' : 'Pend.'}</th><th>Kg</th><th>$</th><th>Vencimiento</th><th>Observaciones</th></tr></thead>
-<tbody>${cuerpo}</tbody></table></body></html>`);
+<h1>${tituloSeguro}</h1>
+<div class="resumen">Impreso el ${fmtFechaHora(new Date(), true)}</div>
+${contenido}</body></html>`);
   w.document.close();
   setTimeout(() => w.print(), 500);
 }
 
 function closePendFundirDetalleModal() {
+  _pendFundirDetalleVersion += 1;
   const modal = $id('pend-fundir-detalle-modal');
   if (modal) modal.classList.remove('open');
 }

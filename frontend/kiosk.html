@@ -6,6 +6,7 @@
 <title>Kiosk — Fundición José Romero</title>
 <script src="/js/vendor/chart.min.js"></script>
 <script src="/js/fechas.js"></script>
+<script src="/js/alertas_calidad.js"></script>
 <script src="/js/pend_fundir.js?v=20260909-1"></script>
 <script src="/js/tendencia.js?v=20260917-3"></script>
 <link rel="stylesheet" href="/css/pend_fundir.css">
@@ -79,6 +80,8 @@ body.has-kiosk-alerts #kiosk-pause { top: 56px; }
 #kiosk-alert-text { flex: 1; font-size: 14px; font-weight: 600; color: #e0d0ff;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #kiosk-alert-counter { font-size: 12px; color: rgba(200,180,255,.7); flex-shrink: 0; }
+#kiosk-alerts[data-alerta-calidad="dureza"] { background: rgba(164,110,0,.35); }
+#kiosk-alerts[data-alerta-calidad="dureza"] :is(#kiosk-alert-icon,#kiosk-alert-text,#kiosk-alert-counter) { color: #ffdb77; }
 
 /* Slide content */
 .ktv { }
@@ -170,6 +173,7 @@ body.has-kiosk-alerts #kiosk-pause { top: 56px; }
     <div class="probeta-mhdr">
       <span style="font-size:22px">&#128203;</span>
       <h3 id="pend-fundir-detalle-titulo">OTs</h3>
+      <button type="button" class="page-btn pend-fundir-imprimir" id="pend-fundir-detalle-imprimir" onclick="_imprimirPendFundirDetalle()" disabled>&#128438; Imprimir</button>
       <button class="probeta-mclose" onclick="closePendFundirDetalleModal()">&#10005;</button>
     </div>
     <div class="probeta-mbody" id="pend-fundir-detalle-modal-body">
@@ -271,6 +275,7 @@ const KIOSK_SLIDES = [
   { id: 'defectos_rech',   label: 'Motivos de Rechazo',   icon: '⚠️', group: 'Estadística', period: true },
   { id: 'defectos_rep',    label: 'Tipos de Reparación',  icon: '🛠️', group: 'Estadística', period: true },
   { id: 'probeta',         label: 'Probetas de Tracción', icon: '🔬', group: 'Calidad',     period: true },
+  { id: 'dureza',          label: ALERTAS_CALIDAD.dureza.titulo, icon: ALERTAS_CALIDAD.dureza.icono, group: 'Calidad' },
   // El kiosko es una pantalla publica sin login -- nunca ofrece "pesos" como
   // unidad (ver el mismo comentario en index.html, que es donde se configura).
   { id: 'pend_fundir_grafico',    label: 'Pendiente de Fundir',     icon: '⚙️', group: 'Producción', period: true,
@@ -481,15 +486,7 @@ function _kioskGoTo(idx) {
   const slide = slides[_kioskIdx];
   const info = $id('kiosk-info');
   if (info) info.textContent = `${slide.icon} ${slide.label}  ·  ${_kioskIdx + 1} / ${slides.length}`;
-  // Ocultar banner de alertas mientras se muestra la slide de probetas
-  const alertBar = $id('kiosk-alerts');
-  if (slide.id === 'probeta') {
-    document.body.classList.remove('has-kiosk-alerts');
-    if (alertBar) alertBar.classList.remove('visible');
-  } else if (_kioskAlerts.length) {
-    document.body.classList.add('has-kiosk-alerts');
-    if (alertBar) alertBar.classList.add('visible');
-  }
+  _kioskCambiarSlideAlerta(slide.id);
   _kioskShowSlide(slide);
   _kioskResetBar();
   clearTimeout(_kioskTimer);
@@ -1004,35 +1001,6 @@ function _kioskRenderDefectos(canvasId, rows) {
   });
 }
 
-function _kioskPageProbeta(slide, rows) {
-  if (!rows || !rows.length) return _kioskWrap(slide, '', '', '<div class="empty-ktv">Sin OTs activas que requieran probeta de tracción</div>');
-  const kpis = _kioskKpi('OTs pendientes', rows.length, 'c-purple');
-  const tbody = rows.map(r => {
-    const matParts = [r.material_agregados, r.material_norma].filter(Boolean);
-    const matCell  = matParts.length ? matParts.join(' — ') : '—';
-    const diasLabel = r.fecha_entrega ? (() => {
-      const diff = Math.round((new Date(r.fecha_entrega) - new Date()) / 86400000);
-      return diff < 0  ? `<strong style="color:var(--red)">−${Math.abs(diff)}d</strong>`
-           : diff === 0 ? `<strong style="color:var(--red)">HOY</strong>`
-           : diff <= 7  ? `<span style="color:var(--yellow)">+${diff}d</span>`
-           : `+${diff}d`;
-    })() : '—';
-    return `<tr>
-      <td><code style="color:var(--purple)">#${r.ot_id}</code></td>
-      <td><div style="font-weight:600">${r.nombrepieza || '—'}</div>${r.codigo_pieza ? '<div style="font-size:12px;color:var(--muted)">'+r.codigo_pieza+'</div>' : ''}</td>
-      <td style="font-size:13px">${r.cliente_nombre || '—'}</td>
-      <td style="font-size:12px;white-space:nowrap">${matCell}</td>
-      <td style="text-align:right">${r.cantidad || '—'}</td>
-      <td style="white-space:nowrap;font-size:13px">${fmtFechaCorta(r.fecha_entrega)}</td>
-      <td style="text-align:right">${diasLabel}</td>
-    </tr>`;
-  }).join('');
-  return _kioskWrap(slide, `${rows.length} OT${rows.length !== 1 ? 's' : ''} activas`, kpis,
-    `<table><thead><tr>
-      <th>OT</th><th>Pieza</th><th>Cliente</th><th>Material</th>
-      <th style="text-align:right">Cant.</th><th>Entrega</th><th style="text-align:right">Días</th>
-    </tr></thead><tbody>${tbody}</tbody></table>`);
-}
 
 // ── Tendencia anual ──────────────────────────────────────────────────────────
 // Barra anual (Entregadas/Rechazadas/Devueltas + proyeccion) via
@@ -1124,7 +1092,7 @@ async function _kioskShowSlide(slide) {
       case 'ranking_rep':     { const m=_sM('ranking_rep');     const d = await _getKioskRankData(m); html = _kioskPageRanking(slide, d?.reparadas,            'kiosk-rank-rep'); afterRender = () => _kioskRenderRanking('kiosk-rank-rep', d?.reparadas);            break; }
       case 'defectos_rech':   { const m=_sM('defectos_rech');   const d = await _getKioskDefData(m);  html = _kioskPageDefectos(slide, d?.defectos,    'kiosk-def-rech'); afterRender = () => _kioskRenderDefectos('kiosk-def-rech', d?.defectos);    break; }
       case 'defectos_rep':    { const m=_sM('defectos_rep');    const d = await _getKioskDefData(m);  html = _kioskPageDefectos(slide, d?.reparaciones, 'kiosk-def-rep');  afterRender = () => _kioskRenderDefectos('kiosk-def-rep',  d?.reparaciones); break; }
-      case 'probeta':         { const m=_sM('probeta');         const d = await api('/api/alertas/probeta_traccion?meses='+m); html = _kioskPageProbeta(slide, d);          break; }
+      case 'probeta': case 'dureza': { html = await _kioskCargarPaginaAlertaCalidad(slide, _kcfg, _sM(slide.id)); break; }
       case 'pend_fundir_grafico': {
         const m = _sM('pend_fundir_grafico');
         html = _kioskShellPendFundir(slide);
@@ -1180,57 +1148,6 @@ async function _kioskShowSlide(slide) {
   }
 }
 
-// ── Alert cycling ──────────────────────────────────────────────────────────────
-let _kioskAlerts = [], _kioskAlertIdx = 0, _kioskAlertTimer = null;
-const KIOSK_ALERT_INTERVAL = 6000;
-
-async function _kioskStartAlerts() {
-  _kioskStopAlerts();
-  try { const _kc=_kioskGetConfig(); const _pm=_kc.slidesMeses?.['probeta']??_kc._dfltM??6; _kioskAlerts = await api('/api/alertas/probeta_traccion?meses=' + _pm); } catch(e) { _kioskAlerts = []; }
-  _kioskAlertIdx = 0;
-  if (!_kioskAlerts.length) return;
-  document.body.classList.add('has-kiosk-alerts');
-  const bar = $id('kiosk-alerts');
-  if (bar) bar.classList.add('visible');
-  _kioskAlertRender();
-  _kioskAlertTimer = setInterval(_kioskAlertTick, KIOSK_ALERT_INTERVAL);
-}
-
-function _kioskStopAlerts() {
-  if (_kioskAlertTimer) { clearInterval(_kioskAlertTimer); _kioskAlertTimer = null; }
-  _kioskAlerts = [];
-}
-
-function _kioskAlertRender() {
-  const txt = $id('kiosk-alert-text'), cnt = $id('kiosk-alert-counter');
-  if (!txt || !_kioskAlerts.length) return;
-  const a = _kioskAlerts[_kioskAlertIdx];
-  const fechaLabel = a.fecha_entrega ? '  ·  Entrega: ' + fmtFechaCorta(a.fecha_entrega) : '';
-  const matParts = [a.material_agregados, a.material_norma].filter(Boolean);
-  const matLabel = matParts.length ? '  ·  ' + matParts.join(' — ') : '';
-  txt.textContent = 'Probeta de Tracción  —  ' + (a.nombrepieza || '?')
-    + '  ·  ' + (a.cliente_nombre || '?')
-    + '  ·  OT #' + a.ot_id + matLabel + fechaLabel;
-  if (cnt) cnt.textContent = (_kioskAlertIdx + 1) + ' / ' + _kioskAlerts.length;
-}
-
-function _kioskAlertTick() {
-  if (!_kioskAlerts.length) return;
-  _kioskAlertIdx = (_kioskAlertIdx + 1) % _kioskAlerts.length;
-  if (_kioskAlertIdx === 0) {
-    const _kc2=_kioskGetConfig(); const _pm2=_kc2.slidesMeses?.['probeta']??_kc2._dfltM??6;
-    api('/api/alertas/probeta_traccion?meses=' + _pm2).then(fresh => {
-      _kioskAlerts = fresh;
-      if (!fresh.length) {
-        document.body.classList.remove('has-kiosk-alerts');
-        const bar = $id('kiosk-alerts');
-        if (bar) bar.classList.remove('visible');
-        _kioskStopAlerts();
-      }
-    }).catch(() => {});
-  }
-  _kioskAlertRender();
-}
 
 // ── Keyboard ───────────────────────────────────────────────────────────────────
 document.addEventListener('keydown', e => {

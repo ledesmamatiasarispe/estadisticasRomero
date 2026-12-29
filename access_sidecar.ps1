@@ -95,7 +95,10 @@ $workerScript = {
             # filas eso eran los 20-45 segundos que tardaban los endpoints de
             # listado. List[object].Add() es O(1) amortizado.
             $filasList = [System.Collections.Generic.List[object]]::new()
-            while ($rdr.Read()) {
+            $offset = [int]$payload.offset
+            $limite = [int]$payload.limite
+            while ($offset -gt 0 -and $rdr.Read()) { $offset-- }
+            while (($limite -le 0 -or $filasList.Count -lt $limite) -and $rdr.Read()) {
                 $fila = [ordered]@{}
                 for ($c = 0; $c -lt $rdr.FieldCount; $c++) { $fila[$cols[$c]] = ConvertTo-JsonValueW $rdr.GetValue($c) }
                 $filasList.Add($fila)

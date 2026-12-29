@@ -1,38 +1,43 @@
-"""main.py — GNC API: FastAPI + sync Access → SQLite + frontend."""
+"""GNC API con acceso directo a Access y datos propios en SQLite."""
 import asyncio
 import bisect
 import concurrent.futures as _cf
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
 import sys
 import time as _time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from datetime import date as date_cls, datetime, timedelta
+from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from statistics import median
+from typing import Annotated, Iterable, List, Literal, Optional, Sequence
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import Field
 
 from asset_version import inject_asset_versions
+from _migrate_prov_informes import migrar_informes
 import access_directo
 
 ROOT       = Path(__file__).parent
 DB_PATH    = ROOT / "data" / "gnc.db"
-EXPORTS    = ROOT / "data" / "exports"
 FRONTEND   = ROOT / "frontend"
-PS32       = r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
-PS_SCRIPT  = ROOT / "sync_access.ps1"
 
 # Carpetas con fotos de modelos, en orden de prioridad -- las fotos de FotosDeModelos
 # quedaron repartidas entre estas dos redes compartidas con el tiempo (833 nombres se
@@ -125,6 +130,10 @@ _MESES_ES = ['', 'Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun',
              'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic']
 
 
+def _hoy_buenos_aires() -> date_cls:
+    return datetime.now(timezone(timedelta(hours=-3))).date()
+
+
 def _sem_label(fecha_str: str) -> str:
     """'21–27 Jul' or '28 Jul–3 Ago' for the Mon-Sun week containing fecha_str."""
     try:
@@ -167,393 +176,11 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-# ── Estado del sync ────────────────────────────────────────────────────────────
-
-sync_state: dict = {
-    "status":    "idle",   # idle | syncing | ready | error
-    "last_sync": None,
-    "tables":    [],
-    "error":     None,
-    "progress":  {"done": 0, "total": 0, "phase": ""},
-    "groups":    {},       # poblado en lifespan desde sync.SYNC_GROUPS
-}
-
-def _should_auto_sync() -> bool:
-    """True si no hay sync previo o el último terminó hace ≥10 horas."""
-    if not DB_PATH.exists():
-        return True
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        row = conn.execute(
-            "SELECT ended_at FROM _sync_log ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        conn.close()
-        if not row or not row[0]:
-            return True
-        last = datetime.fromisoformat(row[0])
-        elapsed = (datetime.now() - last).total_seconds()
-        return elapsed >= 36000  # 10 hours
-    except Exception:
-        return True
-
-
-def _sync_pausado() -> bool:
-    """True mientras el sync (scheduler + auto-sync de arranque + los 2
-    endpoints manuales) está pausado -- ver seed de 'sync_pausado' en
-    _seed_lookups. Ausente = no pausado (comportamiento normal), igual que
-    auto_update_enabled."""
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        row = conn.execute(
-            "SELECT value FROM _launcher_config WHERE key = 'sync_pausado'"
-        ).fetchone()
-        conn.close()
-        return bool(row and row[0] == "1")
-    except Exception:
-        return False
-
-
-def _reservar_sync() -> bool:
-    """Marca sync_state["status"] como "syncing" de forma atómica -- False si
-    ya había uno en curso, True si acaba de reservarlo. Todo disparador de
-    sync (scheduler, los 3 endpoints POST, el auto-sync de arranque) tiene
-    que llamar ESTO -- nunca solo leer sync_state["status"] -- antes de
-    programar la corrida (con asyncio.create_task o, en el scheduler, antes
-    del await directo). Entre un simple chequeo y que la tarea creada
-    arranque a correr su propio cuerpo (recién ahí pondría "syncing") puede
-    colarse OTRO disparador que vea el mismo status viejo y lance un segundo
-    sync en paralelo contra la misma base -- esto pasó de verdad en
-    producción: dos sync completos pisándose dejaron cada fila de Pedidos,
-    Remitos y PreciosHistóricos duplicada (mismo DROP+CREATE+INSERT corriendo
-    dos veces a la vez, cada uno insertando lo suyo en la tabla que el otro
-    recién recreó). Sin ningún `await` entre el chequeo y el set, esto es
-    atómico en un event loop de un solo hilo -- la llamada que lo reserva
-    pasa a ser la única dueña de la corrida; run_sync/run_sync_group ya no
-    chequean el status por su cuenta, confían en que si los llamaron es
-    porque ya se reservó."""
-    if sync_state["status"] == "syncing":
-        return False
-    sync_state["status"] = "syncing"
-    return True
-
-
-# ── Sync ───────────────────────────────────────────────────────────────────────
-
-async def run_sync(full_refresh: bool = False):
-    import sync as sync_module
-
-    sync_state["status"]   = "syncing"
-    sync_state["error"]    = None
-    mode_label = "completo" if full_refresh else "incremental"
-    sync_state["progress"] = {"done": 0, "total": 0, "phase": f"Exportando desde Access ({mode_label})..."}
-    log.info("Iniciando sync Access → SQLite (full_refresh=%s)...", full_refresh)
-
-    loop = asyncio.get_event_loop()
-
-    # 0. Escribir watermarks (omitir en full_refresh para forzar sync completo)
-    if not full_refresh and DB_PATH.exists():
-        try:
-            _wm_conn = sqlite3.connect(DB_PATH)
-            wm = sync_module.write_watermarks(_wm_conn, EXPORTS)
-            _wm_conn.close()
-            log.info("Watermarks escritos: %d tablas en modo incremental.", len(wm))
-        except Exception as _e:
-            log.warning("No se pudieron escribir watermarks: %s. Sync será completo.", _e)
-    elif full_refresh:
-        # Borrar watermarks para que Access exporte todo
-        wm_path = EXPORTS / "watermarks.json"
-        if wm_path.exists():
-            wm_path.unlink()
-        log.info("Full refresh: watermarks eliminados, Access exportará todas las filas.")
-
-    # 1. PowerShell 32-bit: Access → CSVs
-    # Timeout duro: sync_access.ps1 le pone CommandTimeout=180 a cada consulta
-    # OLEDB, pero eso solo cubre que el comando EMPIECE a devolver resultados
-    # -- una vez que el DataReader está leyendo filas, un corte de red hacia
-    # \\Laboratorio (recurso remoto, PC aparte) puede dejarlo esperando el
-    # próximo paquete para siempre, sin ningún timeout que lo corte (visto en
-    # vivo: la exportación se clava en Trabajos/TrabajosNoyería, 0% CPU,
-    # ningún avance en minutos). Sin este timeout acá, ese cuelgue se lleva
-    # puesto todo el sync (y con el scheduler nuevo, 4 veces por día en vez
-    # de 1) -- con él, subprocess.run mata el PowerShell colgado y el sync
-    # de esa vuelta queda en error, listo para reintentar en el próximo ciclo.
-    def _run_ps():
-        import re
-        import threading
-
-        try:
-            proc = subprocess.Popen(
-                [PS32, "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                 "-File", str(PS_SCRIPT),
-                 "-OutputDir", str(EXPORTS),
-                 "-DbPath", r"M:\bases\2011\datos\datosunificado2010.accdb"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, errors="replace", bufsize=1,
-            )
-        except Exception as e:
-            # Cualquier otro error al lanzar el subproceso (ej. un OSError si
-            # el corte de red hacia \\Laboratorio pasa justo al arrancar) --
-            # sin este catch-all, la excepción se escapaba hasta el scheduler
-            # automático y lo mataba para siempre (ver el try/except
-            # alrededor de run_sync() en _full_sync_scheduler).
-            return e
-
-        # Mismo timeout duro de siempre (ver comentario de arriba), ahora
-        # como Timer en vez de subprocess.run(timeout=...) porque hace falta
-        # leer el stdout linea a linea para el contador de progreso -- kill()
-        # cierra el pipe y desbloquea el for de abajo si quedó esperando un
-        # paquete que nunca llega.
-        colgado = {"v": False}
-        def _matar_por_cuelgue():
-            colgado["v"] = True
-            proc.kill()
-        timer = threading.Timer(900, _matar_por_cuelgue)
-        timer.start()
-        try:
-            for linea in proc.stdout:
-                sys.stdout.write(linea)
-                sys.stdout.flush()
-                m = re.match(r"\[sync_access\]\s*\[(\d+)/(\d+)\]\s*(.+)", linea)
-                if m:
-                    done, total, nombre = int(m.group(1)), int(m.group(2)), m.group(3).strip()
-                    sync_state["progress"] = {
-                        "done": done, "total": total,
-                        "phase": f"Exportando desde Access ({mode_label}): {nombre}",
-                    }
-            proc.wait()
-        finally:
-            timer.cancel()
-        return None if colgado["v"] else proc
-
-    result = await loop.run_in_executor(None, _run_ps)
-    if result is None:
-        sync_state["status"]   = "error"
-        sync_state["error"]    = "PowerShell sync colgado (sin avance 15 min) -- abortado, reintenta en el próximo ciclo"
-        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-        log.error("PowerShell sync: sin avance en 15 min, abortado (posible corte de red hacia \\\\Laboratorio).")
-        return
-    if isinstance(result, Exception):
-        sync_state["status"]   = "error"
-        sync_state["error"]    = f"PowerShell sync: error inesperado al lanzar el proceso -- {result}"
-        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-        log.error("PowerShell sync: excepción inesperada al lanzar el subproceso: %s", result)
-        return
-    if result.returncode != 0:
-        sync_state["status"]   = "error"
-        sync_state["error"]    = "PowerShell sync falló (ver consola)"
-        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-        log.error("PowerShell sync falló con código %d", result.returncode)
-        return
-
-    # 2. CSV → SQLite
-    sync_state["progress"] = {"done": 0, "total": 0, "phase": "Importando tablas..."}
-
-    def _on_progress(done: int, total: int):
-        sync_state["progress"] = {"done": done, "total": total, "phase": "Importando tablas..."}
-
-    def _run_import():
-        return sync_module.sync_all(EXPORTS, DB_PATH,
-                                    on_progress=_on_progress,
-                                    full_refresh=full_refresh)
-
-    try:
-        summary = await loop.run_in_executor(None, _run_import)
-        sync_state["status"]    = "ready"
-        sync_state["last_sync"] = summary["ended_at"]
-        sync_state["progress"]  = {"done": 0, "total": 0, "phase": ""}
-        sync_state["tables"]    = [
-            {"name": t["table"], "safe": t.get("safe", ""), "rows": t["rows"]}
-            for t in summary["tables"] if t["ok"]
-        ]
-        log.info("Sync completado: %d tablas OK, %d errores",
-                 summary["tables_ok"], summary["tables_err"])
-    except Exception as e:
-        sync_state["status"]   = "error"
-        sync_state["error"]    = str(e)
-        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-        log.error("Error en importación: %s", e)
-        return
-
-    # Marcar todos los grupos como recién sincronizados (full sync cubre todo)
-    for group in list(sync_state["groups"].keys()):
-        sync_state["groups"][group]["last_sync"] = sync_state["last_sync"]
-
-
-async def run_sync_group(group_name: str):
-    """Sincroniza solo el grupo especificado: PS1 filtrado → sync_group()."""
-    import sync as sync_module
-
-    group_tables = sync_module.SYNC_GROUPS.get(group_name, [])
-    if not group_tables:
-        log.warning("run_sync_group: grupo desconocido '%s'", group_name)
-        return
-    # El chequeo de "¿ya hay un sync en curso?" lo hace el caller con
-    # _reservar_sync() ANTES de programar esta corrida (ver ese docstring) --
-    # acá ya no hace falta (y chequearlo de nuevo sería incorrecto: como el
-    # caller ya puso "syncing" para reservar el lugar, este chequeo siempre
-    # daría true y la función se iría sin hacer nada).
-    sync_state["status"]   = "syncing"
-    sync_state["error"]    = None
-    sync_state["progress"] = {"done": 0, "total": 0, "phase": f"Exportando grupo '{group_name}'..."}
-    log.info("Sync grupo '%s': %d tablas", group_name, len(group_tables))
-
-    loop = asyncio.get_event_loop()
-
-    # 0. Actualizar watermarks solo para las tablas incrementales del grupo
-    if DB_PATH.exists():
-        try:
-            _wm_conn = sqlite3.connect(DB_PATH)
-            sync_module.write_group_watermarks(_wm_conn, EXPORTS, group_name)
-            _wm_conn.close()
-        except Exception as _e:
-            log.warning("No se pudieron escribir watermarks del grupo '%s': %s", group_name, _e)
-
-    # 1. PowerShell: exportar solo las tablas del grupo
-    tables_str = ";".join(group_tables)
-
-    # Mismo timeout duro que en run_sync() -- ver ese comentario (un corte de
-    # red a mitad de tabla puede colgar el DataReader para siempre, sin que
-    # CommandTimeout lo cubra).
-    def _run_ps_group():
-        try:
-            return subprocess.run(
-                [PS32, "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                 "-File", str(PS_SCRIPT),
-                 "-OutputDir", str(EXPORTS),
-                 "-DbPath", r"M:\bases\2011\datos\datosunificado2010.accdb",
-                 "-Tables", tables_str],
-                capture_output=False,
-                timeout=900,
-            )
-        except subprocess.TimeoutExpired:
-            return None
-
-    result = await loop.run_in_executor(None, _run_ps_group)
-    if result is None:
-        sync_state["status"]   = "error"
-        sync_state["error"]    = f"PowerShell colgado para grupo '{group_name}' (sin avance 15 min) -- abortado"
-        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-        log.error("PS1 grupo '%s': sin avance en 15 min, abortado (posible corte de red hacia \\\\Laboratorio).", group_name)
-        return
-    if result.returncode != 0:
-        sync_state["status"]   = "error"
-        sync_state["error"]    = f"PowerShell falló para grupo '{group_name}'"
-        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-        log.error("PS1 falló para grupo '%s' (código %d)", group_name, result.returncode)
-        return
-
-    # 2. CSV → SQLite (solo tablas del grupo)
-    sync_state["progress"] = {"done": 0, "total": 0, "phase": f"Importando grupo '{group_name}'..."}
-
-    def _on_progress(done: int, total: int):
-        sync_state["progress"] = {"done": done, "total": total,
-                                   "phase": f"Importando '{group_name}'..."}
-
-    def _run_import():
-        return sync_module.sync_group(group_name, EXPORTS, DB_PATH, on_progress=_on_progress)
-
-    try:
-        summary = await loop.run_in_executor(None, _run_import)
-        now_iso  = summary["ended_at"]
-        sync_state["status"]    = "ready"
-        sync_state["last_sync"] = now_iso
-        sync_state["progress"]  = {"done": 0, "total": 0, "phase": ""}
-        if group_name in sync_state["groups"]:
-            sync_state["groups"][group_name]["last_sync"]  = now_iso
-            sync_state["groups"][group_name]["tables_ok"]  = summary["tables_ok"]
-        log.info("Sync grupo '%s' OK: %d tablas, %d errores",
-                 group_name, summary["tables_ok"], summary["tables_err"])
-    except Exception as e:
-        sync_state["status"]   = "error"
-        sync_state["error"]    = str(e)
-        sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-        log.error("Error en sync grupo '%s': %s", group_name, e)
-
-
-# Horas de arranque del sync completo -- cada 2hs dentro de la ventana
-# 8:00-15:00 (confirmado con el usuario). No se agrega una a las 16:00
-# porque quedaría afuera de esa ventana.
-_SYNC_COMPLETO_HORAS = (8, 10, 12, 14)
-
-
-async def _full_sync_scheduler():
-    """Full refresh (todas las tablas, sin watermarks) cada 2hs dentro de la
-    ventana 8:00-15:00 -- reemplaza el esquema anterior (grupos incrementales
-    por intervalo + un full sync diario a las 12:00) por uno solo: mismo
-    sync completo, repetido varias veces en el horario en que la PC donde
-    vive el Access seguro sigue prendida (se apaga sola a las 19:00, bien
-    afuera de esta ventana, así que después de eso \\Laboratorio -- el
-    recurso de red de donde exporta el PS1 -- deja de estar disponible).
-
-    Además de simplificar el esquema, correr completo varias veces por día
-    en vez de una sola vez a mediodía achica la ventana en la que
-    Trabajos/HorasPorFecha (antes sincronizados solo por grupo, con
-    Trabajos date-rolling de últimos 3 meses) podían arrastrar un dato
-    cargado tarde en una OT vieja.
-
-    Chequea cada 60s si la hora actual está en _SYNC_COMPLETO_HORAS Y esa
-    franja todavía no corrió hoy -- mismo estilo de loop simple que el
-    scheduler anterior, sin depender de una librería de cron (sobrevive un
-    restart a mitad de franja: si el proceso arranca después de que empezó
-    una hora del horario y esa franja no corrió, corre apenas lo nota).
-
-    Si una corrida (de franja o de reintento) termina en error -- típicamente
-    un corte de red hacia \\Laboratorio -- se reprograma un reintento a 1h de
-    esa falla, en vez de esperar a la próxima franja de 2hs (confirmado con
-    el usuario: se vio en producción un corte que tumbó los 4 syncs del día
-    seguidos, sin que nada lo reintentara hasta el día siguiente). El
-    reintento se repite cada 1h mientras siga fallando, y se cancela solo
-    cuando una corrida -- de franja o de reintento -- sale bien."""
-    log.info("Scheduler de sync completo iniciado (%s, cada 2hs; reintento a 1h si falla).",
-              ", ".join(f"{h}:00" for h in _SYNC_COMPLETO_HORAS))
-    ultima_franja_corrida: tuple[date_cls, int] | None = None
-    proximo_reintento: datetime | None = None
-    while True:
-        await asyncio.sleep(60)
-        if _sync_pausado():
-            continue  # no marca franja/reintento -- al reactivar, retoma normal
-        ahora = datetime.now()
-        franja = (ahora.date(), ahora.hour)
-        es_franja = ahora.hour in _SYNC_COMPLETO_HORAS and franja != ultima_franja_corrida
-        es_reintento = not es_franja and proximo_reintento is not None and ahora >= proximo_reintento
-        if es_franja or es_reintento:
-            if es_franja:
-                ultima_franja_corrida = franja
-            if not _reservar_sync():
-                log.info("Full sync: omitido, ya hay un sync en curso.")
-                continue
-            motivo = f"{ahora.hour}:00" if es_franja else "reintento tras falla"
-            log.info("Full sync (%s): iniciando.", motivo)
-            try:
-                await run_sync(full_refresh=True)
-                if sync_state["status"] == "error":
-                    proximo_reintento = ahora + timedelta(hours=1)
-                    log.warning("Full sync (%s): fallo, reintenta a las %s.",
-                                motivo, proximo_reintento.strftime("%H:%M"))
-                else:
-                    proximo_reintento = None
-            except Exception as e:
-                # run_sync ya atrapa sus fallos esperados (timeout de PS1,
-                # returncode != 0, excepcion de importacion) y deja sync_state
-                # en "error" sin propagar nada -- si de todos modos algo se
-                # escapa hasta aca (p. ej. una excepcion que no sea
-                # TimeoutExpired al lanzar el subproceso), este bloque es lo
-                # unico que evita que ESTE while True muera para siempre: sin
-                # el, un solo corte de red mata el scheduler automatico por el
-                # resto de la vida del proceso (visto en producción: días
-                # sin ningún sync automático, solo manuales).
-                log.error("Full sync (%s): excepción no manejada: %s", motivo, e)
-                sync_state["status"]   = "error"
-                sync_state["error"]    = f"Sync automático falló con excepción inesperada: {e}"
-                sync_state["progress"] = {"done": 0, "total": 0, "phase": ""}
-                proximo_reintento = ahora + timedelta(hours=1)
-
-
 # ── DB helper ─────────────────────────────────────────────────────────────────
 
 def get_db() -> sqlite3.Connection:
     if not DB_PATH.exists():
-        raise HTTPException(503, "Base de datos no disponible aún — sync en progreso")
+        raise HTTPException(503, "Base de datos local no disponible")
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA mmap_size = 134217728")   # 128 MB mmap — pages shared via OS file cache
@@ -567,7 +194,7 @@ def _access_first(sql: str, params: Sequence = ()) -> dict | None:
     return rows[0] if rows else None
 
 
-def _consultar_ids_access(sql: str, ids: Iterable[int]) -> list[dict]:
+def _consultar_ids_access(sql: str, ids: Iterable[int] | Iterable[str]) -> list[dict]:
     ids = sorted(set(ids))
     result = []
     for i in range(0, len(ids), 200):
@@ -651,11 +278,20 @@ def table_names_map(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def list_user_tables(conn: sqlite3.Connection) -> list[str]:
-    """Tablas de usuario (excluye _prefijadas)."""
+    """Tablas propias visibles en el explorador."""
+    registradas = table_names_map(conn)
     rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\\_%' ESCAPE '\\' ORDER BY name"
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name NOT GLOB '_*' AND name NOT GLOB 'sqlite_*' ORDER BY name"
     ).fetchall()
-    return [r["name"] for r in rows]
+    # GNC conserva nombres de materiales propios que difieren de Access.
+    return [r["name"] for r in rows if r["name"] not in registradas or r["name"] == "TiposMaterial"]
+
+
+def _catalogo_explorador(conn: sqlite3.Connection) -> dict[str, str]:
+    catalogo = {name: name for name in list_user_tables(conn)}
+    catalogo.update((name, display) for name, display in table_names_map(conn).items() if not name.startswith("_"))
+    return catalogo
 
 
 # ── Auth helpers ──────────────────────────────────────────────────────────────
@@ -756,7 +392,7 @@ def _require_probeta_editar(user: dict = Depends(_get_auth_user)) -> dict:
     finally:
         conn.close()
     if not ok:
-        raise HTTPException(403, "No tenés permiso para activar/desactivar probeta de tracción")
+        raise HTTPException(403, "No tenés permiso para editar las alertas de calidad")
     return user
 
 
@@ -826,7 +462,7 @@ def _redactar_precios(obj):
     return obj
 
 
-# ── Lookup tables (manually maintained, survive sync) ─────────────────────────
+# ── Tablas locales de la aplicación ─────────────────────────
 
 def _seed_lookups():
     """Crea y semilla tablas de lookup que no existen en Access."""
@@ -852,9 +488,12 @@ def _seed_lookups():
     conn.execute("""
         CREATE TABLE IF NOT EXISTS _piezas_config (
             pieza_id              INTEGER PRIMARY KEY,
-            pide_probeta_traccion INTEGER NOT NULL DEFAULT 0
+            pide_probeta_traccion INTEGER NOT NULL DEFAULT 0,
+            pide_dureza_lote      INTEGER NOT NULL DEFAULT 0
         )
     """)
+    if "pide_dureza_lote" not in {r[1] for r in conn.execute("PRAGMA table_info(_piezas_config)")}:
+        conn.execute("ALTER TABLE _piezas_config ADD COLUMN pide_dureza_lote INTEGER NOT NULL DEFAULT 0")
     # Analoga a _piezas_sin_peso (ver dashboard_pendiente_fundir_sin_peso) pero para
     # precio: registra desde cuando una pieza pendiente de fundir viene sin precio
     # resoluble (sin tarifa cargada en Precios, o con tarifa por kg pero sin peso).
@@ -888,16 +527,6 @@ def _seed_lookups():
     # arranque sin depender de la API.
     conn.execute(
         "INSERT OR IGNORE INTO _launcher_config (key, value) VALUES ('auto_update_enabled', '1')"
-    )
-    # Pausa temporal de TODO el sync (scheduler, auto-sync de arranque y los
-    # 3 endpoints manuales) mientras se prueba el módulo de lectura directa
-    # a Access (access_directo.py) -- pedido explícito del usuario, para que
-    # el sync no compita por la conexión mientras se mide el modo directo.
-    # INSERT OR IGNORE: esto solo pausa la PRIMERA vez que corre esta
-    # migración (hoy); un admin que la reactive después desde el panel no
-    # se la vuelve a pisar en el próximo restart.
-    conn.execute(
-        "INSERT OR IGNORE INTO _launcher_config (key, value) VALUES ('sync_pausado', '1')"
     )
     conn.execute("""
         CREATE TABLE IF NOT EXISTS _usuarios (
@@ -1268,8 +897,7 @@ def _seed_lookups():
         )
         for sec in _ALL_SECCIONES:
             conn.execute("INSERT OR IGNORE INTO _permisos (legajo, seccion) VALUES (0, ?)", (sec,))
-    # Correcciones sobre TiposMaterial (Access tiene datos incompletos/incorrectos).
-    # Se aplican en cada arranque para sobrevivir sincronizaciones.
+    # Nombres de material para las consultas sobre las tablas locales.
     _tipos_material_fixes = [
         ("1",  "Común Finos"),
         ("3",  "Común"),
@@ -1363,6 +991,7 @@ def _seed_lookups():
             created_at      TEXT
         )
     """)
+    migrar_informes(conn)
     # Índice de Precios al Consumidor Nacional (INDEC, base dic-2016) -- para
     # el checkbox "ajustar por inflación" de Última actividad (Dashboard).
     # Un valor por mes ("YYYY-MM-01" -> índice); se sincroniza on-demand
@@ -1699,43 +1328,7 @@ def _seed_lookups():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    import sync as sync_module
-
     _seed_lookups()
-
-    # Inicializar sub-dict de estado por grupo
-    for group in sync_module.SYNC_GROUPS:
-        sync_state["groups"][group] = {"last_sync": None, "tables_ok": 0}
-
-    if not _sync_pausado() and _should_auto_sync() and _reservar_sync():
-        log.info("Auto-sync: iniciando sync completo (primera vez o ≥10 h sin sync)")
-        asyncio.create_task(run_sync())
-    else:
-        log.info("Auto-sync: omitido (%s)", "pausado para pruebas" if _sync_pausado() else "sync reciente detectado")
-        sync_state["status"] = "ready"
-        # sync_state es en memoria y arranca vacío en cada restart -- sin esto,
-        # reiniciar el servidor poco después de un sync exitoso (como el que
-        # dispara este mismo "omitido") mostraba last_sync=None/tables=[] en
-        # /api/sync/status durante horas, pese a que la base ya estaba al día.
-        try:
-            _log_conn = sqlite3.connect(DB_PATH)
-            _log_conn.row_factory = sqlite3.Row
-            _row = _log_conn.execute(
-                "SELECT ended_at, detail_json FROM _sync_log ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            _log_conn.close()
-            if _row:
-                sync_state["last_sync"] = _row["ended_at"]
-                sync_state["tables"] = [
-                    {"name": t["table"], "safe": t.get("safe", ""), "rows": t["rows"]}
-                    for t in json.loads(_row["detail_json"]) if t["ok"]
-                ]
-                for group in sync_state["groups"]:
-                    sync_state["groups"][group]["last_sync"] = sync_state["last_sync"]
-        except Exception as _e:
-            log.warning("No se pudo hidratar sync_state desde _sync_log: %s", _e)
-
-    asyncio.create_task(_full_sync_scheduler())
 
     vigilancia_access = asyncio.create_task(access_directo.vigilar_sidecar())
     try:
@@ -1777,68 +1370,6 @@ if _js_dir.exists():
 _css_dir = FRONTEND / "css"
 if _css_dir.exists():
     app.mount("/css", StaticFiles(directory=str(_css_dir)), name="css")
-
-
-# ── Endpoints API ─────────────────────────────────────────────────────────────
-
-@app.get("/api/sync/status")
-def sync_status():
-    return {**sync_state, "pausado": _sync_pausado()}
-
-
-@app.post("/api/sync")
-async def trigger_sync():
-    if _sync_pausado():
-        raise HTTPException(409, "Sync pausado (modo prueba de lectura directa) — reactivalo desde Admin")
-    if not _reservar_sync():
-        raise HTTPException(409, "Sync ya en progreso")
-    asyncio.create_task(run_sync())
-    return {"message": "Sync iniciado"}
-
-
-@app.post("/api/sync/full")
-async def trigger_full_sync():
-    """Re-descarga TODAS las tablas desde Access ignorando watermarks."""
-    if _sync_pausado():
-        raise HTTPException(409, "Sync pausado (modo prueba de lectura directa) — reactivalo desde Admin")
-    if not _reservar_sync():
-        raise HTTPException(409, "Sync ya en progreso")
-    asyncio.create_task(run_sync(full_refresh=True))
-    return {"message": "Full sync iniciado — todas las tablas se re-descargarán desde Access"}
-
-
-@app.put("/api/sync/pausado")
-async def set_sync_pausado(req: Request, admin: dict = Depends(_require_admin)):
-    """Admin-only: pausa/reactiva TODO el sync (scheduler, auto-sync de
-    arranque, y los 2 endpoints manuales de arriba) -- pedido explícito del
-    usuario para probar el módulo de lectura directa (access_directo.py)
-    sin que el sync compita por la conexión a Access mientras tanto."""
-    body = await req.json()
-    pausado = bool(body.get("pausado"))
-    conn = get_db()
-    try:
-        conn.execute(
-            "INSERT OR REPLACE INTO _launcher_config (key, value) VALUES ('sync_pausado', ?)",
-            ("1" if pausado else "0",),
-        )
-        conn.commit()
-        return {"pausado": pausado}
-    finally:
-        conn.close()
-
-
-@app.post("/api/sync/group/{group_name}")
-async def trigger_group_sync(group_name: str):
-    """Fuerza el sync manual de un grupo específico (en_curso, movimientos, resoluciones, maestros)."""
-    import sync as sync_module
-    if group_name not in sync_module.SYNC_GROUPS:
-        raise HTTPException(404, f"Grupo '{group_name}' desconocido. "
-                                  f"Grupos válidos: {list(sync_module.SYNC_GROUPS.keys())}")
-    if not _reservar_sync():
-        raise HTTPException(409, "Sync ya en progreso")
-    asyncio.create_task(run_sync_group(group_name))
-    return {"message": f"Sync del grupo '{group_name}' iniciado",
-            "tables": sync_module.SYNC_GROUPS[group_name]}
 
 
 # ── Auth endpoints ────────────────────────────────────────────────────────────
@@ -2067,13 +1598,8 @@ async def put_launcher_config(request: Request, admin: dict = Depends(_require_a
         conn.close()
 
 
-# ── Experimento: lectura directa a Access, sin sync ────────────────────────────
-# Pedido explícito del usuario para "probar qué pasa" con un modo que lee
-# Access en vivo en lugar de la copia sincronizada en SQLite -- ver
-# access_directo.py / access_sidecar.ps1. Es un módulo aparte y acotado (un
-# visor de solo lectura sobre una tabla a la vez): no reemplaza sync.py ni
-# ninguna pantalla real todavía, así que no hace falta volver a nada si el
-# experimento no sirve.
+# ── Diagnóstico de Access ─────────────────────────────────────────────────────
+
 @app.get("/api/test/access_directo")
 def test_access_directo(tabla: str = "", limit: int = 50, admin: dict = Depends(_require_admin)):
     t0 = _time.monotonic()
@@ -2113,19 +1639,66 @@ def test_trabajos_directo(
 def get_tables():
     conn = get_db()
     try:
-        names_map = table_names_map(conn)
-        tables    = list_user_tables(conn)
-        result    = []
-        for t in tables:
-            count = conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
-            result.append({
-                "name":         t,
-                "display_name": names_map.get(t, t),
-                "row_count":    count,
-            })
-        return result
+        catalogo = _catalogo_explorador(conn)
+        conteos = {t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in list_user_tables(conn)}
     finally:
         conn.close()
+
+    remotas = [(name, display) for name, display in catalogo.items() if name not in conteos]
+    for inicio in range(0, len(remotas), 12):
+        lote = remotas[inicio:inicio + 12]
+        consulta = " UNION ALL ".join(
+            f"SELECT {i} AS posicion, Count(*) AS filas FROM [{display}]"
+            for i, (_, display) in enumerate(lote)
+        )
+        for row in access_directo.ejecutar(consulta):
+            conteos[lote[row["posicion"]][0]] = row["filas"]
+    return [{"name": name, "display_name": catalogo[name], "row_count": conteos[name]}
+            for name in sorted(catalogo)]
+
+
+def _explorador_columnas_access(conn: sqlite3.Connection, table_name: str) -> tuple[str, list[list[str]]]:
+    if table_name.startswith("_") or table_name not in table_names_map(conn):
+        raise HTTPException(404, f"Tabla '{table_name}' no encontrada")
+    meta = conn.execute(
+        "SELECT display_name, columns_json FROM _table_names WHERE safe_name = ?", (table_name,),
+    ).fetchone()
+    return meta["display_name"], json.loads(meta["columns_json"])
+
+
+def _explorador_filas_access(
+    table_name: str, display: str, columnas: list[list[str]], page: int, page_size: int,
+    search: Optional[str], sort: Optional[str], direction: str,
+) -> dict:
+    campos = {safe: f"t.[{original}]" for safe, original in columnas}
+    origen = f"FROM [{display}] t"
+    where = ""
+    params = []
+    if search and search.strip():
+        where = "WHERE " + " OR ".join(f"({field} & '') LIKE ?" for field in campos.values())
+        params = [f"%{search.strip()}%"] * len(campos)
+    total = _access_first(f"SELECT Count(*) AS n {origen} {where}", params)["n"]
+    offset = (page - 1) * page_size
+    rows = []
+    if offset < total:
+        primero = next(iter(campos.values()))
+        elegido = campos.get(sort, primero)
+        orden = f"{elegido} {'DESC' if sort in campos and direction == 'desc' else 'ASC'}"
+        if elegido != primero:
+            orden += f", {primero} ASC"
+        proyeccion = ", ".join(f"{field} AS [{safe}]" for safe, field in campos.items())
+        rows = access_directo.ejecutar(
+            f"SELECT TOP {offset + page_size} {proyeccion} {origen} {where} ORDER BY {orden}",
+            params, offset=offset, limite=page_size,
+        )
+        if len(rows) > page_size:
+            raise access_directo.AccessNoDisponible("El conector de Access no aplicó el límite del listado")
+    return {
+        "table": table_name, "display_name": display,
+        "columns": [{"key": key, "label": label} for key, label in columnas],
+        "rows": rows, "total": total, "page": page, "page_size": page_size,
+        "pages": max(1, (total + page_size - 1) // page_size),
+    }
 
 
 @app.get("/api/tables/{table_name}")
@@ -2141,7 +1714,8 @@ def get_table_rows(
     try:
         tables = list_user_tables(conn)
         if table_name not in tables:
-            raise HTTPException(404, f"Tabla '{table_name}' no encontrada")
+            display, columnas = _explorador_columnas_access(conn, table_name)
+            return _explorador_filas_access(table_name, display, columnas, page, page_size, search, sort, dir)
 
         # Obtener columnas
         cols_info = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
@@ -2203,42 +1777,53 @@ def get_table_rows(
 @app.get("/api/tables/{table_name}/export")
 def export_table_csv(table_name: str):
     import csv
-    import io
+    from tempfile import SpooledTemporaryFile
 
     conn = get_db()
+    archivo = SpooledTemporaryFile(max_size=1024 * 1024, mode="w+t", encoding="utf-8", newline="")
     try:
+        writer = csv.writer(archivo)
         tables = list_user_tables(conn)
-        if table_name not in tables:
-            raise HTTPException(404, f"Tabla '{table_name}' no encontrada")
-
-        names_map = table_names_map(conn)
-        display   = names_map.get(table_name, table_name)
-
-        cols_info = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
-        col_names = [c["name"] for c in cols_info]
-
-        rows = conn.execute(f'SELECT * FROM "{table_name}"').fetchall()
-
-        def generate():
-            buf = io.StringIO()
-            w   = csv.writer(buf)
-            w.writerow(col_names)
-            yield buf.getvalue()
-            buf.seek(0); buf.truncate()
-
-            for row in rows:
-                w.writerow(list(row))
-                yield buf.getvalue()
-                buf.seek(0); buf.truncate()
-
-        safe_display = display.replace('"', '').replace("'", "")
-        return StreamingResponse(
-            generate(),
-            media_type="text/csv; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{safe_display}.csv"'},
-        )
+        if table_name in tables:
+            display = table_names_map(conn).get(table_name, table_name)
+            cols_info = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+            col_names = [c["name"] for c in cols_info]
+            writer.writerow(col_names)
+            writer.writerows(conn.execute(f'SELECT * FROM "{table_name}"'))
+        else:
+            display, columnas = _explorador_columnas_access(conn, table_name)
+            col_names = [safe for safe, _ in columnas]
+            campos = ", ".join(f"t.[{original}] AS [{safe}]" for safe, original in columnas)
+            orden = ", ".join(f"t.[{original}]" for _, original in columnas[:2])
+            writer.writerow(col_names)
+            lote = 4000
+            total = _access_first(f"SELECT Count(*) AS n FROM [{display}]")["n"]
+            for offset in range(0, total, lote):
+                rows = access_directo.ejecutar(
+                    f"SELECT TOP {offset + lote} {campos} FROM [{display}] t ORDER BY {orden}",
+                    offset=offset, limite=lote,
+                )
+                if len(rows) > lote:
+                    raise access_directo.AccessNoDisponible("El conector de Access no aplicó el límite de exportación")
+                writer.writerows([row[col] for col in col_names] for row in rows)
+        archivo.seek(0)
+    except BaseException:
+        archivo.close()
+        raise
     finally:
         conn.close()
+
+    def generate():
+        with archivo:
+            while bloque := archivo.read(64 * 1024):
+                yield bloque
+
+    safe_display = display.replace('"', '').replace("'", "")
+    return StreamingResponse(
+        generate(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_display}.csv"'},
+    )
 
 
 # ── Analytics ─────────────────────────────────────────────────────────────────
@@ -2287,6 +1872,7 @@ _PROXIMOS_SELECT = """
         qty.tot_rechazada,
         qty.tot_entregada,
         COALESCE(pc.pide_probeta_traccion, 0) AS pide_probeta_traccion,
+        COALESCE(pc.pide_dureza_lote, 0) AS pide_dureza_lote,
         CASE WHEN pp.pesopieza > 0 THEN pp.pesopieza ELSE pz.peso_promedio END AS peso_kg,
         t_last."códdeagregados" AS codigo_material,
         COALESCE(tm.sobrenombrematerial, t_last."códdeagregados") AS material
@@ -2336,12 +1922,17 @@ _PROXIMOS_SELECT = """
       AND COALESCE(qty.tot_entregada, 0) = 0
 """
 
+_ESTADOS_OT_CERRADOS = ("K", "D", "A", "B")
+
+
 def _resolve_ot_estados(rows: list) -> list:
     est = _est_map(None)
     result = []
     for r in rows:
         d = dict(r)
         code = d.get("ot_estado") or ""
+        if code.strip().upper() in _ESTADOS_OT_CERRADOS:
+            d["pide_dureza_lote"] = 0
         # ot_estado_cod va además de ot_estado (la etiqueta) para que el
         # frontend pueda pintar el estado con el mismo color que usa en
         # Trabajos/Cargar moldeo (ver _OT_COLOR_LETRA) -- el código crudo no
@@ -2352,13 +1943,22 @@ def _resolve_ot_estados(rows: list) -> list:
     return result
 
 
-def _piezas_config_probeta_map(conn: sqlite3.Connection) -> dict:
-    return {r["pieza_id"]: r["pide_probeta_traccion"] for r in conn.execute(
-        "SELECT pieza_id, pide_probeta_traccion FROM _piezas_config"
+_SIN_ALERTAS_CALIDAD = dict(pide_probeta_traccion=0, pide_dureza_lote=0)
+
+
+def _piezas_config_alertas_map(conn: sqlite3.Connection) -> dict:
+    return {r["pieza_id"]: {campo: r[campo] for campo in _SIN_ALERTAS_CALIDAD} for r in conn.execute(
+        "SELECT pieza_id, pide_probeta_traccion, pide_dureza_lote FROM _piezas_config"
     ).fetchall()}
 
 
-# Los indicadores de probeta se incorporan desde _piezas_config después de consultar Access.
+def _aplicar_alertas_calidad_trabajo(trabajo: dict, config: dict | sqlite3.Row | None) -> None:
+    trabajo.update(config if config is not None else _SIN_ALERTAS_CALIDAD)
+    if (trabajo["estadotrabajo"] or "").strip().upper() in _ESTADOS_OT_CERRADOS:
+        trabajo["pide_dureza_lote"] = 0
+
+
+# Los indicadores de calidad se incorporan desde _piezas_config después de consultar Access.
 def _proximos_select_access(top: int | None = None) -> str:
     # El subselect de last_ot prioriza la OT viva más nueva (ver
     # reemplazogenerado) y solo cae al MAX absoluto si TODAS están Anuladas
@@ -2421,11 +2021,11 @@ def _proximos_rows_access(filtro_fecha_sql: str, params: list, top: int | None =
     rows = access_directo.ejecutar(_proximos_select_access(top) + filtro_fecha_sql, params)
     conn = get_db()
     try:
-        pc = _piezas_config_probeta_map(conn)
+        pc = _piezas_config_alertas_map(conn)
     finally:
         conn.close()
     for r in rows:
-        r["pide_probeta_traccion"] = pc.get(r.get("pieza_id"), 0)
+        r.update(pc.get(r.get("pieza_id"), _SIN_ALERTAS_CALIDAD))
     return _resolve_ot_estados(rows)
 
 
@@ -2506,11 +2106,11 @@ def dashboard_entregados(meses: int = 6):
     """, [-meses])
     conn = get_db()
     try:
-        pc = _piezas_config_probeta_map(conn)
+        pc = _piezas_config_alertas_map(conn)
     finally:
         conn.close()
     for r in rows:
-        r["pide_probeta_traccion"] = pc.get(r.get("pieza_id"), 0)
+        r.update(pc.get(r.get("pieza_id"), _SIN_ALERTAS_CALIDAD))
     return _resolve_ot_estados(rows)
 
 
@@ -2562,7 +2162,7 @@ _CTE_PIEZAS_ULTIMA_PRODUCCION = """
 _COD_CLIENTE_BATIPLANE = "BA3"
 
 # O/C (Impreso/Confirmado) se muestran como "programado" -- comparten el mismo
-# criterio de "pre-fundición" que P en todos lados (ver _moldeoTraerRosterOTs,
+# criterio de "pre-fundición" que P en todos lados (ver get_moldeo_preparacion,
 # _moldeoColorEstado, _OT_COLOR_LETRA). Compartido por dashboard_pendiente_fundir
 # y dashboard_pendiente_fundir_calendario para que el mismo estado no se agrupe
 # distinto en cada una.
@@ -2639,6 +2239,13 @@ _CANTIDAD_OT_ACTIVA_CALENDARIO_ACCESS = """
         t.cantidad - IIF(t.cantidadfundida IS NULL, 0, t.cantidadfundida),
         IIF(t.cantidadproducida IS NULL, 0, t.cantidadproducida))
 """
+
+_FECHA_CARGA_O_PEDIDO_ACCESS = "IIF(t.fechacargaot IS NULL, p.fechapedido, t.fechacargaot)"
+# Las OT con vencimiento se muestran según la fecha de la casilla. Para las
+# OT sin vencimiento, la fecha de carga o pedido acota el resumen «Sin fecha».
+_FECHA_PERIODO_CALENDARIO_ACCESS = (
+    f"IIF(t.fechaprevista IS NULL, {_FECHA_CARGA_O_PEDIDO_ACCESS}, t.fechaprevista)"
+)
 
 
 @app.get("/api/dashboard/pendiente_fundir")
@@ -2744,13 +2351,11 @@ def dashboard_pendiente_fundir(meses: int = 6, user: Optional[dict] = Depends(_g
 
 @app.get("/api/dashboard/pendiente_fundir/calendario")
 def dashboard_pendiente_fundir_calendario(meses: int = 6, incluir_entregadas: bool = False):
-    """Igual base que dashboard_pendiente_fundir (mismo criterio de "pendiente"
-    y misma ventana de antigüedad de OT) pero agregado por fecha de entrega
-    (fechaprevista) en vez de por material -- para el modo calendario: cuanto
-    Programado/Fundido (OTs y kg) vence cada día, sumando todos los materiales.
-    Cada campo programado/fundido trae además batiplane, igual que en
-    dashboard_pendiente_fundir. Las entregadas se agrupan por fechaprevista
-    y usan la cantidad efectivamente entregada."""
+    """OT y kg por fecha prevista de entrega, incluido el desglose de Batiplane.
+
+    El período se aplica al vencimiento y la carga se usa para las OT sin fecha
+    prevista. Las entregadas usan la cantidad efectivamente entregada.
+    """
     meses = max(1, min(meses, 60))
     conn = get_db()
     try:
@@ -2777,7 +2382,7 @@ def dashboard_pendiente_fundir_calendario(meses: int = 6, incluir_entregadas: bo
                         LEFT JOIN {_piezas_peso_access()} pz ON pz.pieza_id = np.ID
                     WHERE t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')
                       AND {ocultos_cond}
-                      AND IIF(t.fechacargaot IS NULL, p.fechapedido, t.fechacargaot) >= DateAdd('m', ?, DateValue(Now()))
+                      AND {_FECHA_PERIODO_CALENDARIO_ACCESS} >= DateAdd('m', ?, DateValue(Now()))
                       AND {filtro}
                 ) AS base
                 GROUP BY estado, fecha, es_batiplane
@@ -2834,6 +2439,9 @@ def dashboard_pendiente_fundir_detalle(
     olvidadas: bool = Query(False),
     user: Optional[dict] = Depends(_get_auth_user_optional),
     solo_entregadas: bool = False,
+    por_calendario: bool = False,
+    fecha_desde: date_cls | None = None,
+    fecha_hasta: date_cls | None = None,
 ):
     """Lista de OTs (Trabajos) individuales detras de un numero de
     dashboard_pendiente_fundir (codigo+estado, clic en una barra) o de
@@ -2848,16 +2456,16 @@ def dashboard_pendiente_fundir_detalle(
     conn = get_db()
     try:
         _trabajo_oculto_purgar_cambiados(conn)
+        por_fecha = fecha or por_calendario or fecha_desde or fecha_hasta
+        fecha_periodo = (
+            _FECHA_PERIODO_CALENDARIO_ACCESS if por_fecha and not olvidadas
+            else _FECHA_CARGA_O_PEDIDO_ACCESS
+        )
         where = [
             _FILTRO_OT_ENTREGADA_ACCESS if solo_entregadas else _FILTRO_OT_ACTIVA_CALENDARIO_ACCESS,
             "t.CódDeAgregados NOT IN ('--', '4', 'Ar', 'ar', 'AR')",
             _ocultos_condicion_access(conn),
-            # Mismo filtro de antigüedad de OT que dashboard_pendiente_fundir_calendario
-            # -- faltaba acá (meses se recibía pero nunca se usaba), así que una OT
-            # vieja (por fechacargaot/fechapedido) que el calendario ya excluye de su
-            # total seguía apareciendo en este detalle, rompiendo la garantía de que
-            # la lista coincide exacto con lo que el usuario tocó.
-            "IIF(t.fechacargaot IS NULL, p.fechapedido, t.fechacargaot) >= DateAdd('m', ?, DateValue(Now()))",
+            f"{fecha_periodo} >= DateAdd('m', ?, DateValue(Now()))",
         ]
         params: list = [-meses]
         if olvidadas and not solo_entregadas:
@@ -2877,6 +2485,12 @@ def dashboard_pendiente_fundir_detalle(
         if fecha:
             where.append("Format(t.fechaprevista, 'yyyy-mm-dd') = ?")
             params.append(fecha)
+        if fecha_desde:
+            where.append("t.fechaprevista >= CDate(?)")
+            params.append(fecha_desde.isoformat())
+        if fecha_hasta:
+            where.append("t.fechaprevista < DateAdd('d', 1, CDate(?))")
+            params.append(fecha_hasta.isoformat())
 
         cantidad = "t.cantidadentregada" if solo_entregadas else _CANTIDAD_OT_ACTIVA_CALENDARIO_ACCESS
         rows = access_directo.ejecutar(f"""
@@ -3719,45 +3333,76 @@ def dashboard_ultima_actividad(user: Optional[dict] = Depends(_get_auth_user_opt
 def toggle_probeta_traccion(
     pieza_id: int, activar: bool = True, user: dict = Depends(_require_probeta_editar)
 ):
-    """Activa o desactiva el flag pide_probeta_traccion para una pieza.
-    Mixto (Fase 1): la pieza existe en Access, _piezas_config es propia."""
-    row = access_directo.ejecutar("SELECT id FROM NombreDePiezas WHERE id = ?", [pieza_id])
+    return _toggle_alerta_calidad_pieza(pieza_id, "pide_probeta_traccion", activar)
+
+
+@app.post("/api/piezas/{pieza_id}/dureza_lote")
+def toggle_dureza_lote(
+    pieza_id: int, activar: bool = True, user: dict = Depends(_require_probeta_editar)
+):
+    return _toggle_alerta_calidad_pieza(pieza_id, "pide_dureza_lote", activar)
+
+
+def _toggle_alerta_calidad_pieza(pieza_id: int, campo: str, activar: bool) -> dict:
+    if not _access_first("SELECT id FROM NombreDePiezas WHERE id = ?", (pieza_id,)):
+        raise HTTPException(404, f"Pieza {pieza_id} no encontrada")
+    _guardar_alerta_calidad_piezas([pieza_id], campo, activar)
+    return {"pieza_id": pieza_id, campo: activar}
+
+
+def _guardar_alerta_calidad_piezas(pieza_ids: Sequence[int], campo: str, activar: bool) -> None:
+    if not pieza_ids:
+        return
     conn = get_db()
     try:
-        if not row:
-            raise HTTPException(404, f"Pieza {pieza_id} no encontrada")
-        conn.execute("""
-            INSERT INTO _piezas_config (pieza_id, pide_probeta_traccion)
+        conn.executemany(f"""
+            INSERT INTO _piezas_config (pieza_id, {campo})
             VALUES (?, ?)
-            ON CONFLICT(pieza_id) DO UPDATE SET pide_probeta_traccion = excluded.pide_probeta_traccion
-        """, (pieza_id, 1 if activar else 0))
+            ON CONFLICT(pieza_id) DO UPDATE SET {campo} = excluded.{campo}
+        """, [(id_pieza, int(activar)) for id_pieza in pieza_ids])
         conn.commit()
-        return {"pieza_id": pieza_id, "pide_probeta_traccion": activar}
     finally:
         conn.close()
 
 
 @app.get("/api/alertas/probeta_traccion")
 def alertas_probeta_traccion(meses: int = 6):
-    """Devuelve OTs activas (no entregadas) de piezas con pide_probeta_traccion=1, dentro del período.
-    Mixto (Fase 1): _piezas_config es propia (sin equivalente en Access),
-    así que no se puede cruzar con un solo JOIN -- primero se trae de
-    SQLite la lista (chica) de pieza_id marcadas, después se filtra Access
-    por esos ids."""
-    meses = max(1, min(meses, 60))
+    return _alertas_calidad_pendientes("pide_probeta_traccion", meses)
+
+
+@app.get("/api/alertas/dureza_lote")
+def alertas_dureza_lote():
+    return _alertas_calidad_pendientes("pide_dureza_lote")
+
+
+def _alertas_calidad_pendientes(campo: str, meses: int = 6) -> list[dict]:
     conn = get_db()
     try:
         pieza_ids = [r["pieza_id"] for r in conn.execute(
-            "SELECT pieza_id FROM _piezas_config WHERE pide_probeta_traccion = 1"
+            f"SELECT pieza_id FROM _piezas_config WHERE {campo} = 1"
         ).fetchall()]
     finally:
         conn.close()
     if not pieza_ids:
         return []
 
+    if campo == "pide_dureza_lote":
+        # La medición sigue pendiente después de la fundición o del remito,
+        # hasta que se cierre la OT. El estado del pedido y la fecha no la cierran.
+        cerrados = ", ".join(f"'{estado}'" for estado in _ESTADOS_OT_CERRADOS)
+        filtro = f"AND (t.estadotrabajo IS NULL OR UCase(Trim(t.estadotrabajo)) NOT IN ({cerrados}))"
+    else:
+        meses = max(1, min(meses, 60))
+        filtro = f"""
+          AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
+          AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
+          AND (t.cantidadentregada IS NULL OR t.cantidadentregada = 0)
+          AND (t.cantidadfundida IS NULL OR t.cantidadfundida = 0)
+          AND (idp.fechadeentrega IS NULL
+               OR idp.fechadeentrega >= DateAdd('m', {-meses}, Now()))
+        """
     est = _est_map(None)
-    ph = ",".join("?" * len(pieza_ids))
-    rows = access_directo.ejecutar(f"""
+    rows = _consultar_ids_access(f"""
         SELECT
             np.id AS pieza_id,
             np.nombrepieza,
@@ -3778,49 +3423,38 @@ def alertas_probeta_traccion(meses: int = 6):
             INNER JOIN Trabajos t ON t.iditempedido = idp.iditempedido)
             LEFT JOIN Materiales m1 ON CStr(m1.especificaciónmaterial) = t.códmaterial)
             LEFT JOIN TiposMaterial tm ON tm.códmaterial = CStr(t.códdeagregados)
-        WHERE np.id IN ({ph})
-          AND UCase(p.estadopedido) NOT IN ('K','D','A','B')
-          AND UCase(idp.estadoitem) NOT IN ('K','D','A','B')
-          AND (t.cantidadentregada IS NULL OR t.cantidadentregada = 0)
-          AND (t.cantidadfundida IS NULL OR t.cantidadfundida = 0)
-          AND (idp.fechadeentrega IS NULL
-               OR idp.fechadeentrega >= DateAdd('m', ?, Now()))
-        ORDER BY idp.fechadeentrega ASC, np.nombrepieza ASC
-    """, pieza_ids + [-meses])
-    result = []
+        WHERE np.id IN ({{ids}})
+          {filtro}
+    """, pieza_ids)
     for d in rows:
         if d.get("fecha_entrega") == "":
             d["fecha_entrega"] = None  # Format(NULL,...) en Jet da '', no NULL
         code = d.get("ot_estado") or ""
         d["ot_estado"] = est.get(code, code) if code else None
-        result.append(d)
-    return result
+    return sorted(rows, key=lambda d: (d["fecha_entrega"] or "", (d["nombrepieza"] or "").casefold()))
 
 
 @app.post("/api/clientes/{codigo}/probeta_traccion")
 def toggle_probeta_traccion_cliente(
     codigo: str, activar: bool = True, user: dict = Depends(_require_probeta_editar)
 ):
-    """Activa o desactiva pide_probeta_traccion en TODAS las piezas de un cliente.
-    Mixto (Fase 1): cliente/piezas existen en Access, _piezas_config es propia."""
+    return _toggle_alerta_calidad_cliente(codigo, "pide_probeta_traccion", activar)
+
+
+@app.post("/api/clientes/{codigo}/dureza_lote")
+def toggle_dureza_lote_cliente(
+    codigo: str, activar: bool = True, user: dict = Depends(_require_probeta_editar)
+):
+    return _toggle_alerta_calidad_cliente(codigo, "pide_dureza_lote", activar)
+
+
+def _toggle_alerta_calidad_cliente(codigo: str, campo: str, activar: bool) -> dict:
     cl = access_directo.ejecutar("SELECT códigocliente FROM Clientes WHERE códigocliente = ?", [codigo])
     if not cl:
         raise HTTPException(404, f"Cliente '{codigo}' no encontrado")
     pieza_ids = access_directo.ejecutar("SELECT id FROM NombreDePiezas WHERE códcliente = ?", [codigo])
-    if not pieza_ids:
-        return {"cliente_id": codigo, "piezas_actualizadas": 0, "pide_probeta_traccion": activar}
-    valor = 1 if activar else 0
-    conn = get_db()
-    try:
-        conn.executemany("""
-            INSERT INTO _piezas_config (pieza_id, pide_probeta_traccion)
-            VALUES (?, ?)
-            ON CONFLICT(pieza_id) DO UPDATE SET pide_probeta_traccion = excluded.pide_probeta_traccion
-        """, [(r["id"], valor) for r in pieza_ids])
-        conn.commit()
-        return {"cliente_id": codigo, "piezas_actualizadas": len(pieza_ids), "pide_probeta_traccion": activar}
-    finally:
-        conn.close()
+    _guardar_alerta_calidad_piezas([r["id"] for r in pieza_ids], campo, activar)
+    return {"cliente_id": codigo, "piezas_actualizadas": len(pieza_ids), campo: activar}
 
 
 @app.get("/api/piezas_config")
@@ -3831,7 +3465,7 @@ def get_piezas_config():
     conn = get_db()
     try:
         pc_rows = conn.execute(
-            "SELECT pieza_id, pide_probeta_traccion FROM _piezas_config"
+            "SELECT pieza_id, pide_probeta_traccion, pide_dureza_lote FROM _piezas_config"
         ).fetchall()
     finally:
         conn.close()
@@ -3856,6 +3490,7 @@ def get_piezas_config():
             "nombrepieza": p["nombrepieza"],
             "cliente_nombre": p["cliente_nombre"],
             "pide_probeta_traccion": r["pide_probeta_traccion"],
+            "pide_dureza_lote": r["pide_dureza_lote"],
         })
     result.sort(key=lambda d: d["nombrepieza"] or "")
     return result
@@ -4226,7 +3861,7 @@ def analytics_overview(desde: Optional[int] = Query(None), hasta: Optional[int] 
             ORDER BY Sum(t.CantidadEntregada) DESC
         """, [f"{año_actual - 1}-01-01"])
 
-        n_tablas = len(list_user_tables(conn))
+        n_tablas = len(_catalogo_explorador(conn))
         tasa = round(año_dev / año_ent * 100, 2) if año_ent else 0
 
         resultado = {
@@ -5540,6 +5175,172 @@ def analytics_semanal(semanas: int = Query(default=12, ge=4, le=52)):
     return {"semanas": result}
 
 
+def _carga_semanal_pedidos_access(desde: date_cls, hasta: date_cls, cliente: str | None) -> list[dict]:
+    filtro_cliente = "AND p.códigocliente = ?" if cliente else ""
+    params = [desde.isoformat(), hasta.isoformat(), *([cliente] if cliente else [])]
+    return access_directo.ejecutar(f"""
+        SELECT p.idpedido, p.fechapedido AS fecha, i.cantidadpedida AS piezas,
+               w.peso_promedio AS peso, np.coefcompl AS coef
+        FROM (((Pedidos p INNER JOIN ItemDetallePedido i ON i.idpedido = p.idpedido)
+            LEFT JOIN NombreDePiezas np ON np.id = i.idpieza)
+            LEFT JOIN {_piezas_peso_access()} w ON w.pieza_id = i.idpieza)
+        WHERE p.fechapedido >= CDate(?) AND p.fechapedido < CDate(?)
+          AND (p.parastock IS NULL OR p.parastock = False)
+          AND (p.estadopedido IS NULL OR UCase(p.estadopedido) NOT IN ('A','B'))
+          AND (i.estadoitem IS NULL OR UCase(i.estadoitem) NOT IN ('A','B'))
+          AND i.cantidadpedida > 0 {filtro_cliente}
+    """, params)
+
+
+def _carga_semanal_fundidas_access(desde: date_cls, hasta: date_cls, cliente: str | None) -> list[dict]:
+    filtro_cliente = "AND p.códigocliente = ?" if cliente else ""
+    params = [desde.isoformat(), hasta.isoformat(), *([cliente] if cliente else [])]
+    return access_directo.ejecutar(f"""
+        SELECT f.fecha, t.cantidadfundida AS piezas, np.coefcompl AS coef,
+               IIF(pp.pesopieza > 0, pp.pesopieza, w.peso_promedio) AS peso
+        FROM ((((((Trabajos t INNER JOIN {_coladas_fecha_access()} f
+             ON f.cf = Format(t.códfundición, '000000'))
+            LEFT JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido)
+            LEFT JOIN Pedidos p ON p.idpedido = i.idpedido)
+            LEFT JOIN NombreDePiezas np ON np.id = i.idpieza)
+            LEFT JOIN PesosDePiezas pp ON pp.códpieza = t.idpesopieza)
+            LEFT JOIN {_piezas_peso_access()} w ON w.pieza_id = i.idpieza)
+        WHERE f.fecha >= CDate(?) AND f.fecha < CDate(?)
+          AND (t.estadotrabajo IS NULL OR UCase(t.estadotrabajo) NOT IN ('A','B'))
+          AND t.cantidadfundida > 0 {filtro_cliente}
+    """, params)
+
+
+def _carga_semanal_plazos_access(desde: date_cls, hasta: date_cls, cliente: str | None) -> list[int]:
+    filtro_cliente = "AND p.códigocliente = ?" if cliente else ""
+    candidatos = access_directo.ejecutar(f"""
+        SELECT DISTINCT p.idpedido
+        FROM ((((Remitos r INNER JOIN ItemDetalle d ON d.idnroremito = r.idnroremito)
+            INNER JOIN Trabajos t ON t.iditemtrabajo = d.iditemtrabajo)
+            INNER JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido)
+            INNER JOIN Pedidos p ON p.idpedido = i.idpedido)
+        WHERE r.fecharemito >= CDate(?) AND r.fecharemito < CDate(?)
+          AND (r.marcaborrar IS NULL OR r.marcaborrar = False)
+          AND (p.parastock IS NULL OR p.parastock = False)
+          AND (p.estadopedido IS NULL OR UCase(p.estadopedido) NOT IN ('A','B'))
+          AND d.cantidad > 0 {filtro_cliente}
+    """, [desde.isoformat(), hasta.isoformat(), *([cliente] if cliente else [])])
+    ids = [r["idpedido"] for r in candidatos]
+    lineas = _consultar_ids_access("""
+        SELECT i.idpedido, i.iditempedido, i.cantidadpedida, p.fechapedido
+        FROM ItemDetallePedido i INNER JOIN Pedidos p ON p.idpedido = i.idpedido
+        WHERE i.idpedido IN ({ids}) AND i.cantidadpedida > 0 AND p.fechapedido IS NOT NULL
+          AND (i.estadoitem IS NULL OR UCase(i.estadoitem) NOT IN ('A','B'))
+    """, ids)
+    entregas = _consultar_ids_access("""
+        SELECT t.iditempedido, r.fecharemito, d.cantidad
+        FROM (((Remitos r INNER JOIN ItemDetalle d ON d.idnroremito = r.idnroremito)
+            INNER JOIN Trabajos t ON t.iditemtrabajo = d.iditemtrabajo)
+            INNER JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido)
+        WHERE i.idpedido IN ({ids}) AND r.fecharemito IS NOT NULL
+          AND (r.marcaborrar IS NULL OR r.marcaborrar = False) AND d.cantidad > 0
+    """, ids)
+    remitos_por_linea = {}
+    for r in entregas:
+        fecha = date_cls.fromisoformat(r["fecharemito"][:10])
+        if fecha < hasta:
+            remitos_por_linea.setdefault(r["iditempedido"], []).append((fecha, r["cantidad"]))
+
+    plazos_por_pedido = {}
+    for r in lineas:
+        fecha_pedido = date_cls.fromisoformat(r["fechapedido"][:10])
+        acumulado = 0
+        completa = None
+        for fecha, cantidad in sorted(remitos_por_linea.get(r["iditempedido"], [])):
+            if fecha < fecha_pedido:
+                continue
+            acumulado += cantidad
+            if acumulado >= r["cantidadpedida"]:
+                completa = fecha
+                break
+        plazos_por_pedido.setdefault(r["idpedido"], []).append((fecha_pedido, completa))
+
+    plazos = []
+    for lineas_pedido in plazos_por_pedido.values():
+        if any(fin is None for _, fin in lineas_pedido):
+            continue
+        completa = max(fin for _, fin in lineas_pedido)
+        if desde <= completa < hasta:
+            plazos.append((completa - lineas_pedido[0][0]).days)
+    return sorted(plazos)
+
+
+@app.get("/api/analytics/carga_semanal")
+def analytics_carga_semanal(semanas: int = Query(12, ge=4, le=26), cliente: str | None = None):
+    hoy = _hoy_buenos_aires()
+    lunes = hoy - timedelta(days=hoy.weekday())
+    desde = lunes - timedelta(weeks=semanas)
+    anterior = desde - timedelta(weeks=1)
+    mañana = hoy + timedelta(days=1)
+    with _cf.ThreadPoolExecutor(max_workers=3) as pool:
+        pedidos = pool.submit(_carga_semanal_pedidos_access, anterior, mañana, cliente)
+        fundidas = pool.submit(_carga_semanal_fundidas_access, desde, mañana, cliente)
+        plazos = pool.submit(_carga_semanal_plazos_access, desde, lunes, cliente)
+        rows_pedidos, rows_fundidas, dias = pedidos.result(), fundidas.result(), plazos.result()
+
+    periodos = {
+        anterior + timedelta(weeks=i): {
+            "pedidos": set(), "piezas_ingresadas": 0, "kg_ingresados": 0.0, "lineas_sin_peso": 0,
+            "piezas_fundidas": 0, "kg_fundidos": 0.0, "ots_fundidas_sin_peso": 0,
+        }
+        for i in range(semanas + 2)
+    }
+    for filas, piezas_key, kg_key, sin_peso_key in (
+        (rows_pedidos, "piezas_ingresadas", "kg_ingresados", "lineas_sin_peso"),
+        (rows_fundidas, "piezas_fundidas", "kg_fundidos", "ots_fundidas_sin_peso"),
+    ):
+        for r in filas:
+            fecha = date_cls.fromisoformat(r["fecha"][:10])
+            semana = periodos[fecha - timedelta(days=fecha.weekday())]
+            if "idpedido" in r:
+                semana["pedidos"].add(r["idpedido"])
+            semana[piezas_key] += r["piezas"]
+            peso = (r["peso"] or 0) * (r["coef"] if r["coef"] is not None else 1)
+            if peso > 0:
+                semana[kg_key] += r["piezas"] * peso
+            else:
+                semana[sin_peso_key] += 1
+
+    resultado = []
+    for inicio in periodos:
+        if inicio == anterior:
+            continue
+        r = periodos[inicio]
+        previa = periodos[inicio - timedelta(weeks=1)]
+        kg_previo = previa["kg_ingresados"]
+        cambio = r["kg_ingresados"] - kg_previo
+        resultado.append({
+            **r, "pedidos": len(r["pedidos"]),
+            "desde": inicio.isoformat(), "hasta": min(inicio + timedelta(days=6), hoy).isoformat(),
+            "parcial": inicio == lunes,
+            "kg_ingresados": round(r["kg_ingresados"], 1), "kg_fundidos": round(r["kg_fundidos"], 1),
+            "variacion_kg": round(cambio, 1) if inicio < lunes else None,
+            "variacion_pct": round(100 * cambio / kg_previo, 1) if inicio < lunes and kg_previo else None,
+            "variacion_piezas": r["piezas_ingresadas"] - previa["piezas_ingresadas"] if inicio < lunes else None,
+            "variacion_piezas_pct": round(100 * (r["piezas_ingresadas"] / previa["piezas_ingresadas"] - 1), 1)
+            if inicio < lunes and previa["piezas_ingresadas"] else None,
+        })
+    cerradas = resultado[:-1]
+    mediana = math.ceil(median(dias)) if dias else None
+    p80 = dias[math.ceil(0.8 * len(dias)) - 1] if dias else None
+    return {
+        "hoy": hoy.isoformat(),
+        "semanas": resultado,
+        "promedio_kg_ingresados": round(sum(r["kg_ingresados"] for r in cerradas) / semanas, 1),
+        "promedio_kg_fundidos": round(sum(r["kg_fundidos"] for r in cerradas) / semanas, 1),
+        "plazos": {
+            "pedidos_completos": len(dias), "mediana_dias": mediana, "p80_dias": p80,
+            "fecha_mediana": (hoy + timedelta(days=mediana)).isoformat() if mediana is not None else None,
+            "fecha_p80": (hoy + timedelta(days=p80)).isoformat() if p80 is not None else None,
+        },
+    }
+
+
 @app.get("/api/analytics/top_defectos")
 def analytics_top_defectos(meses: int = Query(default=6, ge=3, le=12)):
     import datetime as _dt
@@ -5909,16 +5710,7 @@ def analytics_cliente_detail(codigo: str):
             )
             dev_pieza = {r["nombredepiezasid_"]: r["devueltas"] for r in dp}
 
-        # probeta config por pieza
-        probeta_set: set[int] = set()
-        if piezas_rows:
-            ids = tuple(r["pieza_id"] for r in piezas_rows)
-            ph = ",".join("?" * len(ids))
-            pb = conn.execute(
-                f"SELECT pieza_id FROM _piezas_config WHERE pieza_id IN ({ph}) AND pide_probeta_traccion = 1",
-                ids,
-            ).fetchall()
-            probeta_set = {r["pieza_id"] for r in pb}
+        alertas_por_pieza = _piezas_config_alertas_map(conn)
 
         piezas = []
         for r in piezas_rows:
@@ -5933,10 +5725,18 @@ def analytics_cliente_detail(codigo: str):
                 "rechazadas": r["rechazadas"],
                 "devueltas": dev,
                 "tasa_devolucion": round(dev / ent * 100, 2) if ent else 0,
-                "pide_probeta_traccion": r["pieza_id"] in probeta_set,
+                **{campo: bool(valor) for campo, valor in alertas_por_pieza.get(
+                    r["pieza_id"], _SIN_ALERTAS_CALIDAD,
+                ).items()},
             })
 
-        todas_con_probeta = bool(piezas) and len(probeta_set) == len(piezas)
+        todas_con_probeta = bool(piezas) and all(r["pide_probeta_traccion"] for r in piezas)
+        catalogo = access_directo.ejecutar(
+            "SELECT id FROM NombreDePiezas WHERE códcliente = ?", [codigo],
+        ) if any(r["pide_dureza_lote"] for r in alertas_por_pieza.values()) else []
+        todas_con_dureza_lote = bool(catalogo) and all(
+            alertas_por_pieza.get(r["id"], _SIN_ALERTAS_CALIDAD)["pide_dureza_lote"] for r in catalogo
+        )
 
         mensual_cl = access_directo.ejecutar("""
             SELECT Format(p.fechapedido, 'yyyy') AS año,
@@ -5966,6 +5766,7 @@ def analytics_cliente_detail(codigo: str):
             "mensual": [dict(r) for r in mensual_cl],
             "piezas": piezas,
             "todas_con_probeta": todas_con_probeta,
+            "todas_con_dureza_lote": todas_con_dureza_lote,
             "raw": _raw("Clientes", "códigocliente", codigo),
         }
     finally:
@@ -6052,7 +5853,7 @@ def analytics_pieza_detail(pieza_id: int):
         }
 
         cfg = conn.execute(
-            "SELECT pide_probeta_traccion FROM _piezas_config WHERE pieza_id = ?", (pieza_id,)
+            "SELECT pide_probeta_traccion, pide_dureza_lote FROM _piezas_config WHERE pieza_id = ?", (pieza_id,)
         ).fetchone()
         pide_probeta = bool(cfg["pide_probeta_traccion"]) if cfg else False
 
@@ -6085,6 +5886,7 @@ def analytics_pieza_detail(pieza_id: int):
             "defectos": defectos,
             "inftecnica": inftecnica,
             "pide_probeta_traccion": pide_probeta,
+            "pide_dureza_lote": bool(cfg["pide_dureza_lote"]) if cfg else False,
             "raw": _raw("NombreDePiezas", "id", pieza_id),
         }
     finally:
@@ -6154,7 +5956,7 @@ def _est_map(conn: sqlite3.Connection) -> dict:
 
 # ── Pedidos ───────────────────────────────────────────────────────────────────
 
-def _paginar_access(id_sql: str, params: list, pk: str, page: int, page_size: int):
+def _paginar_access(id_sql: str, params: list, pk: str, page: int, page_size: int, ids_permitidos: set[int] | None = None):
     """Primera pasada de la paginación de listados Access-directo: trae SOLO
     la columna id (filtrada/ordenada), nunca el resto de las columnas de
     toda la tabla -- Jet no tiene OFFSET, pero además un listado de ~20-30
@@ -6164,8 +5966,10 @@ def _paginar_access(id_sql: str, params: list, pk: str, page: int, page_size: in
     matchean). El llamador hace una segunda consulta acotada a esos ids
     (WHERE pk IN (...)) para traer el resto de las columnas de esa página
     nada más."""
+    if ids_permitidos is not None and not ids_permitidos:
+        return [], 0
     id_rows = access_directo.ejecutar(id_sql, params)
-    all_ids = [r[pk] for r in id_rows]
+    all_ids = [r[pk] for r in id_rows if ids_permitidos is None or r[pk] in ids_permitidos]
     total = len(all_ids)
     offset = (page - 1) * page_size
     return all_ids[offset:offset + page_size], total
@@ -6390,6 +6194,36 @@ def get_piezas(
     page:      int            = Query(1, ge=1),
     page_size: int            = Query(50, ge=1, le=200),
 ):
+    return _listar_piezas(cliente, search, habilitado, page, page_size)
+
+
+@app.get("/api/piezas/tiempos_moldeo")
+def get_piezas_tiempos_moldeo(
+    cliente: Optional[str] = Query(None),
+    search: List[str] = Query(default=[]),
+    habilitado: Optional[bool] = Query(None),
+    solo_con_estimacion: bool = Query(False),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    user: dict = Depends(_get_auth_user),
+):
+    conn = get_db()
+    try:
+        tiempos = _moldeo_tiempos_por_pieza(conn)
+    finally:
+        conn.close()
+    ids = {pieza_id for pieza_id, datos in tiempos.items()
+           if datos["minutos_caja"] is not None or datos["minutos_noyo"] is not None} if solo_con_estimacion else None
+    resultado = _listar_piezas(cliente, search, habilitado, page, page_size, ids)
+    for fila in resultado["rows"]:
+        fila["tiempos_moldeo"] = tiempos.get(fila["id"])
+    return resultado
+
+
+def _listar_piezas(
+    cliente: str | None, search: list[str], habilitado: bool | None, page: int, page_size: int,
+    ids_permitidos: set[int] | None = None,
+):
     """Access directo (Fase 1: puro_access media) -- mismo patrón de
     paginación en Python que get_pedidos (sin OFFSET en Jet)."""
     wp, pa = [], []
@@ -6409,6 +6243,7 @@ def get_piezas(
 
     page_ids, total = _paginar_access(
         f"SELECT np.id {base_from} {where} ORDER BY np.nombrepieza", pa, "id", page, page_size,
+        ids_permitidos,
     )
     rows = []
     if page_ids:
@@ -6540,12 +6375,7 @@ def get_modelo_detail(modelo_id: int, user: Optional[dict] = Depends(_get_auth_u
         for d in movimientos:
             d["operacion_desc"] = tipos_op.get(d["operación"], d["operación"])
 
-        fotos = access_directo.ejecutar("""
-            SELECT idfoto, enlacefotomodelo, enlacefotooriginal, comentario
-            FROM FotosDeModelos
-            WHERE códigomodelo = ? AND habilitada = True
-            ORDER BY idfoto
-        """, [modelo_id])
+        fotos = _fotos_modelos_access([modelo_id]).get(modelo_id, [])
 
         existe_foto_subida = _modelo_foto_subida_path(modelo_id).exists()
         oculta_modelo = _dato_oculto_info(conn, "modelo", modelo_id) if existe_foto_subida else None
@@ -6606,17 +6436,34 @@ def get_modelo_nav(
 
 @app.get("/api/piezas/{pieza_id}/modelos")
 def get_modelos_for_pieza(pieza_id: int):
-    """Access directo (Fase 1: puro_access media) -- COALESCE(a,b) de dos
-    columnas se traduce a IIF(a IS NULL, b, a), Jet no tiene COALESCE."""
-    return access_directo.ejecutar("""
-        SELECT m.códigomodelo, m.nombremodelo,
+    modelos = _modelos_de_piezas_access([pieza_id])
+    for modelo in modelos:
+        modelo.pop("pieza_id")
+    return modelos
+
+
+def _modelos_de_piezas_access(piezas: Iterable[int]) -> list[dict]:
+    return _consultar_ids_access("""
+        SELECT pm.códpieza AS pieza_id, m.códigomodelo, m.nombremodelo,
                IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre
         FROM (PiezasPorModelo pm
             INNER JOIN Modelos m ON pm.códmodelo = m.códigomodelo)
             LEFT JOIN Clientes c ON m.códigodueño = c.códigocliente
-        WHERE pm.códpieza = ?
-        ORDER BY m.nombremodelo
-    """, [pieza_id])
+        WHERE pm.códpieza IN ({ids})
+        ORDER BY m.nombremodelo, m.códigomodelo
+    """, piezas)
+
+
+def _fotos_modelos_access(modelos: Iterable[int]) -> dict[int, list[dict]]:
+    fotos = defaultdict(list)
+    for fila in _consultar_ids_access("""
+        SELECT códigomodelo AS modelo_id, idfoto, enlacefotomodelo, enlacefotooriginal, comentario
+        FROM FotosDeModelos
+        WHERE códigomodelo IN ({ids}) AND habilitada = True
+        ORDER BY idfoto
+    """, modelos):
+        fotos[fila.pop("modelo_id")].append(fila)
+    return fotos
 
 
 @app.get("/api/fotos/modelos/{filename}")
@@ -6634,6 +6481,189 @@ def get_foto_modelo(filename: str):
 
 # ── Fundiciones ───────────────────────────────────────────────────────────────
 
+def _fundiciones_registros_access() -> str:
+    # Los ceros iniciales varían entre las tablas y algunos códigos
+    # históricos se reutilizaron. La fecha propia distingue esas coladas.
+    return f"""(
+        SELECT f.códfundición AS codigo, Format(f.códfundición, '000000') AS codigo_normal,
+               propia.fecha AS fecha_propia, IIF(propia.fecha IS NULL, fpf.fecha, propia.fecha) AS fecha,
+               f.horastallerefectivos, f.horastalleragencia, f.horasnoproductivas,
+               f.planillacerrada, f.planillaimpresa, f.kgdevol, f.kgarenascrap, f.nrocrisol, f.nrocampaña
+        FROM (Fundiciones f
+            LEFT JOIN (
+                SELECT códfundición, Min(fecha) AS fecha FROM FundiciónPorFecha GROUP BY códfundición
+            ) propia ON propia.códfundición = f.códfundición)
+            LEFT JOIN {_coladas_fecha_access()} fpf ON fpf.cf = Format(f.códfundición, '000000')
+    )"""
+
+
+def _fundiciones_coladas_access() -> str:
+    return f"""(
+        SELECT r.codigo_normal, r.fecha,
+               IIF(Count(r.fecha_propia) > 0,
+                   Min(IIF(r.fecha_propia IS NULL, NULL, r.codigo)), Min(r.codigo)) AS codigo,
+               Max(r.horastallerefectivos) AS hs_efectivas,
+               Max(r.horastalleragencia) AS hs_agencia,
+               Max(r.horasnoproductivas) AS hs_no_productivas,
+               Max(r.kgdevol) AS kg_devol, Max(r.kgarenascrap) AS kg_scrap,
+               IIF(Max(IIF(r.planillacerrada, 1, 0)) > 0, True, False) AS planillacerrada,
+               IIF(Max(IIF(r.planillaimpresa, 1, 0)) > 0, True, False) AS planillaimpresa,
+               Max(r.nrocrisol) AS nrocrisol, Max(r.nrocampaña) AS nrocampaña
+        FROM {_fundiciones_registros_access()} r
+        GROUP BY r.codigo_normal, r.fecha
+    )"""
+
+
+def _fundiciones_variantes_access(codigos: Iterable[str]) -> list[dict]:
+    return _consultar_ids_access(f"""
+        SELECT r.codigo, r.codigo_normal, r.fecha, r.planillacerrada
+        FROM {_fundiciones_registros_access()} r
+        WHERE r.codigo_normal IN ({{ids}})
+    """, codigos)
+
+
+def _fundiciones_opciones_cliente(filas: Iterable[dict]) -> dict[str, str]:
+    return {fila["cliente"]: fila["cliente_nombre"] or fila["cliente"] for fila in filas if fila["cliente"]}
+
+
+def _fundiciones_opciones_pieza(filas: Iterable[dict], cliente: str | None) -> dict[int, str]:
+    if not cliente:
+        return {}
+    return {
+        fila["pieza_id"]: fila["nombrepieza"] or f"Pieza {fila['pieza_id']}"
+        for fila in filas if fila["cliente"] == cliente and fila["pieza_id"]
+    }
+
+
+# Mismo criterio de Producción por operario: el stock tomado se cargó
+# a la OT para completar el pedido, pero no se fundió en su colada.
+_FUNDICIONES_ENTREGADAS_COLADA_ACCESS = """IIF(t.cantidaddestock > 0,
+    IIF(t.cantidadentregada < t.cantidaddestock, 0, t.cantidadentregada - t.cantidaddestock),
+    t.cantidadentregada)"""
+
+
+def _fundiciones_trabajos_access(
+    filtros_fecha_codigo: str, parametros: Sequence, cliente: str | None, piezas: Sequence[int], *, detalle: bool = False,
+) -> list[dict]:
+    origen = f"""(Trabajos t INNER JOIN {_fundiciones_registros_access()} r ON t.códfundición = r.codigo)
+        LEFT JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido"""
+    filtros = [filtros_fecha_codigo] if filtros_fecha_codigo else []
+    parametros = list(parametros)
+    if detalle or cliente:
+        origen = f"({origen}) LEFT JOIN Pedidos p ON p.idpedido = i.idpedido"
+    if cliente:
+        filtros.append("p.códigocliente = ?")
+        parametros.append(cliente)
+    if piezas:
+        filtros.append("i.idpieza IN (" + ",".join("?" * len(piezas)) + ")")
+        parametros.extend(piezas)
+    where = "WHERE " + " AND ".join(filtros) if filtros else ""
+    if detalle:
+        return access_directo.ejecutar(f"""
+            SELECT r.codigo_normal, r.fecha, t.iditemtrabajo AS ot_id, t.cuño AS cuno,
+                   t.estadotrabajo AS ot_estado_cod,
+                   IIF(t.códdeagregados IS NULL OR Trim(t.códdeagregados) = '', np.códdeagregados, t.códdeagregados) AS codigo_material,
+                   r.codigo AS colada, r.codigo AS colada_id, t.iditemproducción AS fila,
+                   i.idpieza AS pieza_id, np.nombrepieza, p.códigocliente AS cliente,
+                   IIF(c.nombrefantasía IS NULL OR c.nombrefantasía = '', c.nombrecliente, c.nombrefantasía) AS cliente_nombre,
+                   {_FUNDICIONES_ENTREGADAS_COLADA_ACCESS} AS entregadas, t.cantidadrechazada AS rechazadas,
+                   t.cantidadfundida AS piezas_fundidas
+            FROM (({origen}) LEFT JOIN NombreDePiezas np ON np.id = i.idpieza)
+                LEFT JOIN Clientes c ON c.códigocliente = p.códigocliente
+            {where}
+            ORDER BY t.iditemtrabajo DESC
+        """, parametros)
+    return access_directo.ejecutar(f"""
+        SELECT r.codigo_normal, r.fecha, i.idpieza AS pieza_id, Count(*) AS ordenes,
+               Sum(t.cantidadfundida) AS piezas_fundidas,
+               Sum({_FUNDICIONES_ENTREGADAS_COLADA_ACCESS}) AS entregadas, Sum(t.cantidadrechazada) AS rechazadas,
+               Sum(IIF(t.cantidadrechazada > 0 AND (t.cantidadfundida IS NULL OR t.cantidadfundida <= 0), 1, 0)) AS rechazos_sin_fundidas
+        FROM {origen} {where}
+        GROUP BY r.codigo_normal, r.fecha, i.idpieza
+    """, parametros)
+
+
+def _fundiciones_historial_piezas_access(piezas: Iterable[int | None]) -> dict[int, dict]:
+    ids = {id_pieza for id_pieza in piezas if id_pieza is not None}
+    if not ids:
+        return {}
+    # Access conserva las devoluciones por pieza y semana, sin referencia a la OT.
+    consultas = (
+        ("devueltas_pieza", "pp.nombredepiezasid_", """
+            SELECT pp.nombredepiezasid_ AS pieza_id, Sum(d.cantidaddevolución) AS cantidad
+            FROM ItemDevolución d INNER JOIN PesosDePiezas pp ON pp.códpieza = d.códpieza
+            WHERE pp.nombredepiezasid_ IS NOT NULL {filtro}
+            GROUP BY pp.nombredepiezasid_
+        """),
+        ("entregadas_historicas", "i.idpieza", """
+            SELECT i.idpieza AS pieza_id, Sum(t.cantidadentregada) AS cantidad
+            FROM Trabajos t INNER JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido
+            WHERE t.cantidadentregada > 0 AND i.idpieza IS NOT NULL {filtro}
+            GROUP BY i.idpieza
+        """),
+    )
+    historial = {id_pieza: dict(devueltas_pieza=0, entregadas_historicas=0) for id_pieza in ids}
+    for campo, columna, consulta in consultas:
+        if len(ids) <= 200:
+            filas = _consultar_ids_access(consulta.format(filtro=f"AND {columna} IN ({{ids}})"), ids)
+        else:
+            filas = access_directo.ejecutar(consulta.format(filtro=""))
+        for fila in filas:
+            if fila["pieza_id"] in historial:
+                historial[fila["pieza_id"]][campo] = fila["cantidad"] or 0
+    return historial
+
+
+def _fundiciones_tasa_devolucion(piezas: Iterable[int], historial: dict[int, dict]) -> dict:
+    registros = [historial[id_pieza] for id_pieza in piezas]
+    devueltas = sum(r["devueltas_pieza"] for r in registros) if registros else None
+    entregadas = sum(r["entregadas_historicas"] for r in registros) if registros else None
+    return dict(devueltas_pieza=devueltas, entregadas_historicas=entregadas,
+                pct_devolucion=round(100 * devueltas / entregadas, 2) if entregadas else None)
+
+
+def _fundiciones_pct_rechazo(rechazadas: int | None, fundidas: int | None) -> float | None:
+    return round(100 * rechazadas / fundidas, 2) if rechazadas is not None and fundidas and fundidas > 0 else None
+
+
+def _fundiciones_indicadores_en_ot(ordenes: list[dict]) -> None:
+    historial = _fundiciones_historial_piezas_access(fila["pieza_id"] for fila in ordenes)
+    for fila in ordenes:
+        pieza_id = fila["pieza_id"]
+        fila.update(_fundiciones_tasa_devolucion([pieza_id] if pieza_id is not None else [], historial))
+        if not fila["colada_id"]:
+            fila["entregadas"] = None
+            fila["rechazadas"] = None
+        fila["pct_rechazo_colada"] = _fundiciones_pct_rechazo(fila["rechazadas"], fila["piezas_fundidas"])
+
+
+def _fundiciones_resumen_resultados(
+    coladas: Iterable[dict], produccion: dict, ordenes_sin_colada: int = 0, piezas_sin_colada: int = 0,
+) -> dict:
+    totales = dict(coladas=0, abiertas=0, cerradas=0, ordenes=0, piezas_fundidas=0)
+    sin_fecha = dict(totales, ordenes=ordenes_sin_colada, piezas_fundidas=piezas_sin_colada)
+    periodos: dict[str, dict] = {}
+    fechas = []
+    for colada in coladas:
+        fecha = colada["fecha"]
+        if fecha:
+            fechas.append(fecha[:10])
+        grupo = periodos.setdefault(fecha[:7], dict(totales)) if fecha else sin_fecha
+        fabricado = produccion.get((colada["codigo_normal"], fecha), {})
+        grupo["coladas"] += 1
+        grupo["cerradas" if colada["planillacerrada"] else "abiertas"] += 1
+        grupo["ordenes"] += fabricado.get("ordenes") or 0
+        grupo["piezas_fundidas"] += fabricado.get("piezas_fundidas") or 0
+    for grupo in [sin_fecha, *periodos.values()]:
+        for campo, valor in grupo.items():
+            totales[campo] += valor
+    return {
+        "desde": min(fechas, default=None), "hasta": max(fechas, default=None),
+        "totales": totales, "sin_fecha": sin_fecha,
+        "periodos": [dict(periodo=periodo, **periodos[periodo]) for periodo in sorted(periodos)],
+    }
+
+
 @app.get("/api/fundiciones")
 def get_fundiciones(
     año:     Optional[int]  = Query(None),
@@ -6641,124 +6671,487 @@ def get_fundiciones(
     search:  List[str]      = Query(default=[]),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
+    mes: Optional[int] = Query(None, ge=1, le=12),
+    hasta_hoy: bool = Query(False),
+    cliente: str | None = None,
+    incluir_clientes: bool = Query(False),
+    pieza: list[Annotated[int, Field(ge=1)]] = Query(default=[]),
+    incluir_resumen: bool = Query(False),
+    impresion: Literal["lista", "cunos"] | None = None,
 ):
-    """Access directo (Fase 1: puro_access media) -- mismo patrón de
-    paginación en Python que get_pedidos (sin OFFSET en Jet); `cerrada` va
-    como booleano nativo (Access), no como texto 'True'/'False'."""
+    """Listado por colada y fecha, con los ítems de sus códigos equivalentes."""
+    pieza = list(dict.fromkeys(pieza))
     wp, pa = [], []
     if año:
-        wp.append("Year(fpf.fecha) = ?"); pa.append(año)
+        wp.append("Year(f.fecha) = ?"); pa.append(año)
+    if mes is not None:
+        wp.append("Month(f.fecha) = ?"); pa.append(mes)
+    if hasta_hoy:
+        mañana = _hoy_buenos_aires() + timedelta(days=1)
+        wp.append("f.fecha < DateSerial(?, ?, ?)")
+        pa.extend((mañana.year, mañana.month, mañana.day))
+    for term in search:
+        term = term.strip()
+        formato_taller = re.fullmatch(r"([0-9]{1,4})\s*-\s*([0-9]{2})", term)
+        if formato_taller:
+            wp.append("f.codigo_normal = ?")
+            pa.append("".join(formato_taller.groups()).zfill(6))
+        else:
+            wp.append("f.codigo_normal LIKE ?"); pa.append(f"%{term}%")
+    # La planilla se filtra por la colada agrupada y puede diferir entre variantes.
+    filtros_variantes = " AND ".join(wp).replace("f.", "r.")
+    params_variantes = list(pa)
+    params_produccion = tuple(pa)
     if cerrada is not None:
         wp.append("f.planillacerrada = ?"); pa.append(bool(cerrada))
-    for term in search:
-        wp.append("CStr(f.códfundición) LIKE ?"); pa.append(f"%{term.strip()}%")
     where = ("WHERE " + " AND ".join(wp)) if wp else ""
-    base_from = """FROM Fundiciones f
-            LEFT JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf
-              ON fpf.cf = Format(f.códfundición, "000000")"""
+    base_from = f"FROM {_fundiciones_coladas_access()} f"
+    orden = "ORDER BY f.fecha DESC, f.codigo_normal DESC, f.codigo DESC"
+    select_coladas = """SELECT f.codigo AS códfundición, f.codigo_normal, f.fecha, f.planillacerrada,
+                              f.hs_efectivas AS horastallerefectivos, f.kg_devol AS kgdevol"""
+    consulta_candidatos = f"{select_coladas} {base_from} {where} {orden}"
 
-    page_ids, total = _paginar_access(
-        f"SELECT f.códfundición {base_from} {where} ORDER BY fpf.fecha DESC", pa, "códfundición", page, page_size,
-    )
-    rows = []
-    if page_ids:
-        ph = ",".join("?" * len(page_ids))
-        rows = access_directo.ejecutar(f"""
-            SELECT f.códfundición, fpf.fecha, f.horastallerefectivos,
-                   f.planillacerrada, f.kgdevol
-            {base_from}
-            WHERE f.códfundición IN ({ph}) ORDER BY fpf.fecha DESC
-        """, page_ids)
+    clientes, piezas = {}, {}
+    candidatos = []
+    if cliente or pieza or incluir_clientes:
+        filtros_cliente = ["p.códigocliente IS NOT NULL"]
+        if filtros_variantes:
+            filtros_cliente.append(filtros_variantes)
+        if cliente and not incluir_clientes:
+            filtros_cliente.append("p.códigocliente = ?")
+            params_variantes.append(cliente)
+        if pieza and not incluir_clientes:
+            filtros_cliente.append("i.idpieza IN (" + ",".join("?" * len(pieza)) + ")")
+            params_variantes.extend(pieza)
+        campos_colada = "r.codigo_normal, r.fecha,"
+        if incluir_clientes and cerrada is None:
+            # Sin filtro de planilla, alcanza con las fechas y códigos de cada variante.
+            # Para el combo solo hace falta devolver el detalle de coladas del cliente elegido.
+            campos_colada = ""
+            if cliente:
+                campos_colada = """
+                    IIF(p.códigocliente = ?, r.codigo_normal, NULL) AS codigo_normal,
+                    IIF(p.códigocliente = ?, r.fecha, NULL) AS fecha,
+                """
+                params_variantes[0:0] = [cliente, cliente]
+        campos_pieza, join_pieza = "", ""
+        if incluir_clientes and cliente:
+            campos_pieza = """
+                IIF(p.códigocliente = ?, i.idpieza, NULL) AS pieza_id,
+                IIF(p.códigocliente = ?, np.nombrepieza, NULL) AS nombrepieza,
+            """
+            join_pieza = "LEFT JOIN NombreDePiezas np ON np.id = i.idpieza"
+            params_variantes[0:0] = [cliente, cliente]
+        origen_coladas = (
+            "Fundiciones r ON r.códfundición = t.códfundición"
+            if not campos_colada and not filtros_variantes
+            else f"{_fundiciones_registros_access()} r ON r.codigo = t.códfundición"
+        )
+        coladas_cliente = access_directo.ejecutar(f"""
+            SELECT DISTINCT {campos_pieza} {campos_colada} p.códigocliente AS cliente,
+                   IIF(c.nombrefantasía IS NULL OR c.nombrefantasía = '', c.nombrecliente, c.nombrefantasía) AS cliente_nombre
+            FROM {"(" if join_pieza else ""}((((Trabajos t INNER JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido)
+                INNER JOIN Pedidos p ON p.idpedido = i.idpedido)
+                INNER JOIN {origen_coladas})
+                LEFT JOIN Clientes c ON c.códigocliente = p.códigocliente) {join_pieza}{")" if join_pieza else ""}
+            WHERE {" AND ".join(filtros_cliente)}
+        """, params_variantes)
+        candidatos = access_directo.ejecutar(consulta_candidatos, pa) if coladas_cliente or incluir_clientes else []
+        if incluir_clientes:
+            if cerrada is not None:
+                claves_candidatas = {(r["codigo_normal"], r["fecha"]) for r in candidatos}
+                coladas_cliente = [r for r in coladas_cliente if (r["codigo_normal"], r["fecha"]) in claves_candidatas]
+            clientes = _fundiciones_opciones_cliente(coladas_cliente)
+            cliente = cliente if cliente in clientes else None
+            piezas = _fundiciones_opciones_pieza(coladas_cliente, cliente)
+            pieza = [id_pieza for id_pieza in pieza if id_pieza in piezas]
+        if cliente or pieza:
+            ids_piezas = set(pieza)
+            claves = {
+                (r["codigo_normal"], r["fecha"]) for r in coladas_cliente
+                if (not cliente or r["cliente"].casefold() == cliente.casefold())
+                and (not incluir_clientes or not ids_piezas or r["pieza_id"] in ids_piezas)
+            }
+            candidatos = [r for r in candidatos if (r["codigo_normal"], r["fecha"]) in claves]
+    elif incluir_resumen or impresion:
+        candidatos = access_directo.ejecutar(consulta_candidatos, pa)
+    opciones = {}
+    if incluir_clientes:
+        opciones.update(clientes=clientes, cliente=cliente, piezas=piezas,
+                        pieza=pieza[0] if pieza else None, piezas_aplicadas=pieza)
+    if impresion == "cunos":
+        claves = {(r["codigo_normal"], r["fecha"]) for r in candidatos}
+        ordenes = _fundiciones_trabajos_access(filtros_variantes, params_produccion, cliente, pieza, detalle=True) if claves else []
+        rows = []
+        for fila in ordenes:
+            if (fila.pop("codigo_normal"), fila.pop("fecha")) in claves:
+                fila["cunos"] = _fundicion_cunos_de_ot(fila.pop("cuno"))
+                rows.append(fila)
+        _fundiciones_indicadores_en_ot(rows)
+        return {"rows": rows, "total": len(rows), **opciones}
+    if impresion == "lista":
+        rows = [dict(r) for r in candidatos]
+        total = len(rows)
+    elif cliente or pieza or incluir_clientes or incluir_resumen:
+        inicio = (page - 1) * page_size
+        rows = [dict(r) for r in candidatos[inicio:inicio + page_size]]
+        total = len(candidatos)
+    else:
+        page_ids, total = _paginar_access(
+            f"SELECT f.codigo {base_from} {where} {orden}", pa, "codigo", page, page_size,
+        )
+        rows = access_directo.ejecutar(
+            f"{select_coladas} {base_from} WHERE f.codigo IN ({','.join('?' * len(page_ids))}) {orden}", page_ids,
+        ) if page_ids else []
 
-    fids = [r["códfundición"] for r in rows]
-    item_cnt: dict = {}
-    if fids:
-        ph = ",".join("?" * len(fids))
-        for r in access_directo.ejecutar(
-            f"SELECT códfundición, COUNT(*) as n, SUM(cantidadmoldeada) as total "
-            f"FROM ItemProducción WHERE códfundición IN ({ph}) GROUP BY códfundición", fids
-        ):
-            item_cnt[r["códfundición"]] = (r["n"], r["total"] or 0)
-
-    result = []
-    for d in rows:
-        ic = item_cnt.get(d["códfundición"], (0, 0))
-        d["n_items"] = ic[0]; d["total_moldeadas"] = ic[1]
-        result.append(d)
-
-    return {"rows": result, "total": total, "page": page, "page_size": page_size,
-            "pages": max(1, (total + page_size - 1) // page_size)}
+    por_colada = {(r.pop("codigo_normal"), r["fecha"]): r for r in rows}
+    por_codigo = {}
+    if not impresion:
+        for r in _fundiciones_variantes_access(codigo for codigo, _ in por_colada):
+            colada = por_colada.get((r["codigo_normal"], r["fecha"]))
+            if colada is not None:
+                por_codigo[r["codigo"]] = colada
+    for r in rows:
+        r.update(planillacerrada=bool(r["planillacerrada"]), n_items=0, total_moldeadas=0,
+                 ordenes=0, piezas_fundidas=0)
+    for r in _consultar_ids_access("""
+        SELECT códfundición AS codigo, Count(*) AS n, Sum(cantidadmoldeada) AS total
+        FROM ItemProducción WHERE códfundición IN ({ids}) GROUP BY códfundición
+    """, por_codigo):
+        fila = por_codigo[r["codigo"]]
+        fila["n_items"] += r["n"]
+        fila["total_moldeadas"] += r["total"] or 0
+    resultado = {"rows": rows, "total": total, "page": page, "page_size": page_size,
+                 "pages": max(1, (total + page_size - 1) // page_size)}
+    if incluir_resumen or impresion:
+        trabajos = _fundiciones_trabajos_access(
+            filtros_variantes, params_produccion, cliente, pieza,
+        ) if candidatos else []
+        produccion: dict[tuple, dict] = {}
+        for trabajo in trabajos:
+            clave = (trabajo["codigo_normal"], trabajo["fecha"])
+            cantidad = produccion.setdefault(clave, dict(ordenes=0, piezas_fundidas=0, entregadas=0, rechazadas=0,
+                                                        rechazos_sin_fundidas=0, ids_piezas=set()))
+            for campo in ("ordenes", "piezas_fundidas", "entregadas", "rechazadas", "rechazos_sin_fundidas"):
+                cantidad[campo] += trabajo[campo] or 0
+            if trabajo["pieza_id"] is not None:
+                cantidad["ids_piezas"].add(trabajo["pieza_id"])
+        if incluir_resumen:
+            resultado["resumen"] = _fundiciones_resumen_resultados(candidatos, produccion)
+        historial = _fundiciones_historial_piezas_access(
+            {id_pieza for clave in por_colada for id_pieza in produccion.get(clave, {}).get("ids_piezas", ())},
+        )
+        for clave, fila in por_colada.items():
+            cantidades = produccion.get(clave, {})
+            for campo in ("ordenes", "piezas_fundidas", "entregadas", "rechazadas"):
+                fila[campo] = cantidades.get(campo, 0)
+            fila["pct_rechazo_colada"] = _fundiciones_pct_rechazo(
+                fila["rechazadas"], fila["piezas_fundidas"] if not cantidades.get("rechazos_sin_fundidas") else None,
+            )
+            fila.update(_fundiciones_tasa_devolucion(cantidades.get("ids_piezas", ()), historial))
+    else:
+        for r in _consultar_ids_access("""
+            SELECT códfundición AS codigo, Count(*) AS ordenes, Sum(cantidadfundida) AS piezas_fundidas
+            FROM Trabajos WHERE códfundición IN ({ids}) GROUP BY códfundición
+        """, por_codigo):
+            fila = por_codigo[r["codigo"]]
+            fila["ordenes"] += r["ordenes"]
+            fila["piezas_fundidas"] += r["piezas_fundidas"] or 0
+    resultado.update(opciones)
+    return resultado
 
 
 @app.get("/api/fundiciones/mensual")
 def get_fundiciones_mensual(meses: int = Query(default=12, ge=3, le=36)):
-    """Access directo (Fase 1: puro_access media) -- COUNT(DISTINCT ...) no
-    existe en Jet, pero no hace falta: el join con fpf ya colapsa a una fila
-    por códfundición (su propio GROUP BY), así que COUNT(*) da exactamente
-    lo mismo acá. ORDER BY/GROUP BY van con la expresión real, no el alias
-    (ni siquiera para un alias no agregado como Format(...)->mes)."""
+    """Resumen mensual con el mismo criterio de colada que el listado."""
     rows = access_directo.ejecutar(f"""
-        SELECT TOP {int(meses)} Format(fpf.fecha, 'yyyy-mm') as mes,
+        SELECT TOP {int(meses)} Format(f.fecha, 'yyyy-mm') as mes,
                COUNT(*) as n_coladas,
-               SUM(f.horastallerefectivos) as hs_efectivas,
-               SUM(f.horastalleragencia) as hs_agencia,
-               SUM(f.horasnoproductivas) as hs_no_productivas,
-               SUM(f.kgarenascrap) as kg_scrap,
-               SUM(f.kgdevol) as kg_devol
-        FROM Fundiciones f
-        INNER JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf ON fpf.cf = Format(f.códfundición, "000000")
-        WHERE fpf.fecha IS NOT NULL
-          AND Format(fpf.fecha, 'yyyy-mm') <= Format(Now(), 'yyyy-mm')
-        GROUP BY Format(fpf.fecha, 'yyyy-mm')
-        ORDER BY Format(fpf.fecha, 'yyyy-mm') DESC
+               SUM(f.hs_efectivas) as hs_efectivas, SUM(f.hs_agencia) as hs_agencia,
+               SUM(f.hs_no_productivas) as hs_no_productivas, SUM(f.kg_scrap) as kg_scrap, SUM(f.kg_devol) as kg_devol
+        FROM {_fundiciones_coladas_access()} f
+        WHERE f.fecha IS NOT NULL AND Format(f.fecha, 'yyyy-mm') <= Format(Now(), 'yyyy-mm')
+        GROUP BY Format(f.fecha, 'yyyy-mm')
+        ORDER BY Format(f.fecha, 'yyyy-mm') DESC
     """)
     return {"meses": list(reversed(rows))}
 
 
-@app.get("/api/fundiciones/{fund_id}")
-def get_fundicion_detail(fund_id: int):
-    """Access directo (Fase 1: puro_access media)."""
-    f_rows = access_directo.ejecutar("""
-        SELECT f.códfundición, fpf.fecha, f.horastallerefectivos,
-               f.horastalleragencia, f.horasnoproductivas,
-               f.planillacerrada, f.planillaimpresa,
-               f.kgdevol, f.kgarenascrap, f.nrocrisol, f.nrocampaña
-        FROM Fundiciones f
-        LEFT JOIN (SELECT Format(códfundición, "000000") as cf, MIN(fecha) as fecha FROM [FundiciónPorFecha] GROUP BY Format(códfundición, "000000")) fpf
-          ON fpf.cf = Format(f.códfundición, "000000")
-        WHERE f.códfundición = ?
-    """, [fund_id])
-    if not f_rows:
-        raise HTTPException(404, f"Fundición {fund_id} no encontrada")
+@app.get("/api/fundiciones/resumen")
+def get_fundiciones_resumen(año: Optional[int] = Query(None, ge=1900, le=9998)):
+    hoy = _hoy_buenos_aires()
+    año = año or hoy.year
+    if año > hoy.year:
+        raise HTTPException(422, "El año todavía no comenzó")
+    desde = date_cls(año, 1, 1)
+    hasta = min(hoy, date_cls(año, 12, 31))
+    fin = hasta + timedelta(days=1)
+    periodo = [año, fin.year, fin.month, fin.day]
+    fecha_en_periodo = "{alias}.fecha >= DateSerial(?, 1, 1) AND {alias}.fecha < DateSerial(?, ?, ?)"
 
-    items = access_directo.ejecutar("""
-        SELECT ip.iditemproducción, ip.cantidadmoldeada, ip.cantidadaprobada,
+    por_mes = access_directo.ejecutar(f"""
+        SELECT Month(f.fecha) AS mes, Count(*) AS coladas,
+               Sum(IIF(f.planillacerrada, 0, 1)) AS abiertas
+        FROM {_fundiciones_coladas_access()} f
+        WHERE {fecha_en_periodo.format(alias='f')}
+        GROUP BY Month(f.fecha)
+    """, periodo)
+    coladas = sum(r["coladas"] for r in por_mes)
+    abiertas = sum(r["abiertas"] for r in por_mes)
+    produccion = {}
+    if coladas:
+        # Un mismo código normalizado puede tener varias variantes en Access.
+        # Cada OT se cuenta bajo su código original, igual que en el listado.
+        produccion = _access_first(f"""
+            SELECT Count(*) AS ordenes, Sum(t.cantidadfundida) AS piezas_fundidas
+            FROM Trabajos t INNER JOIN {_fundiciones_registros_access()} r
+                ON t.códfundición = r.codigo
+            WHERE {fecha_en_periodo.format(alias='r')}
+        """, periodo) or {}
+    conteo_por_mes = {r["mes"]: r["coladas"] for r in por_mes}
+    return {
+        "año": año, "desde": desde.isoformat(), "hasta": hasta.isoformat(),
+        "totales": {"coladas": coladas, "abiertas": abiertas, "cerradas": coladas - abiertas,
+                    "ordenes": produccion.get("ordenes") or 0,
+                    "piezas_fundidas": produccion.get("piezas_fundidas") or 0},
+        "meses": [{"mes": mes, "coladas": conteo_por_mes.get(mes, 0)} for mes in range(1, 13)],
+    }
+
+
+def _fundicion_cunos_de_ot(valor: str | None) -> list[str]:
+    # Access puede guardar varios cuños en el mismo campo, como «GA1-GB1».
+    tokens = re.split(r"[\W_]+", (valor or "").upper())
+    return list(dict.fromkeys(c for c in tokens if re.fullmatch(r"[A-ZÑ]{2}[0-9]+", c)))
+
+
+def _fundiciones_resumen_cuno(ordenes: list[dict]) -> dict:
+    variantes = _fundiciones_variantes_access(
+        {fila["codigo_normal"] for fila in ordenes if fila["colada_id"]},
+    )
+    claves = {fila["codigo"]: (fila["codigo_normal"], fila["fecha"]) for fila in variantes}
+    coladas = {}
+    for fila in variantes:
+        clave = claves[fila["codigo"]]
+        if clave not in coladas or fila["planillacerrada"]:
+            coladas[clave] = fila
+    produccion: dict[tuple, dict] = {}
+    for fila in ordenes:
+        fila.pop("codigo_normal")
+        clave = claves.get(fila["colada_id"], (None, None))
+        grupo = produccion.setdefault(clave, {"ordenes": 0, "piezas_fundidas": 0})
+        grupo["ordenes"] += 1
+        grupo["piezas_fundidas"] += fila["piezas_fundidas"] or 0
+    sin_colada = produccion.pop((None, None), {})
+    return _fundiciones_resumen_resultados(
+        (colada for clave, colada in coladas.items() if clave in produccion),
+        produccion, sin_colada.get("ordenes", 0), sin_colada.get("piezas_fundidas", 0),
+    )
+
+
+@app.get("/api/fundiciones/buscar_cuno")
+def buscar_fundiciones_por_cuno(
+    cuno: str = Query(..., max_length=1000),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    cliente: str | None = None,
+    incluir_clientes: bool = Query(False),
+    pieza: list[Annotated[int, Field(ge=1)]] = Query(default=[]),
+    incluir_resumen: bool = Query(False),
+    impresion: Literal["lista", "cunos"] | None = None,
+):
+    pieza = list(dict.fromkeys(pieza))
+    cunos = list(dict.fromkeys(filter(None, re.split(r"[\s,;/-]+", cuno.upper()))))
+    if not cunos or any(not re.fullmatch(r"[A-ZÑ]{2}[0-9]{1,48}", codigo) for codigo in cunos):
+        raise HTTPException(422, "Ingresá cuños completos, separados por comas o espacios, como DK1, DG1.")
+    por_ot = {}
+    filtrar_en_access = bool(cliente) and not incluir_clientes
+    filtro_cliente = "AND p.códigocliente = ?" if filtrar_en_access else ""
+    filtro_pieza = "AND i.idpieza IN (" + ",".join("?" * len(pieza)) + ")" if pieza and not incluir_clientes else ""
+    campos_resumen = "Format(f.códfundición, '000000') AS codigo_normal," if incluir_resumen else ""
+    # Consultar en grupos evita expresiones demasiado grandes para el motor de Access.
+    for i in range(0, len(cunos), 25):
+        lote = cunos[i:i + 25]
+        condiciones = " OR ".join("t.cuño LIKE ?" for _ in lote)
+        params = [f"%{codigo}%" for codigo in lote]
+        if filtrar_en_access:
+            params.append(cliente)
+        if filtro_pieza:
+            params.extend(pieza)
+        candidatos = access_directo.ejecutar(f"""
+            SELECT {campos_resumen} t.iditemtrabajo AS ot_id, t.cuño AS cuno, t.códfundición AS colada,
+                   t.estadotrabajo AS ot_estado_cod,
+                   IIF(t.códdeagregados IS NULL OR Trim(t.códdeagregados) = '', np.códdeagregados, t.códdeagregados) AS codigo_material,
+                   t.iditemproducción AS fila, i.idpieza AS pieza_id, np.nombrepieza, f.códfundición AS colada_id,
+                   {_FUNDICIONES_ENTREGADAS_COLADA_ACCESS} AS entregadas, t.cantidadrechazada AS rechazadas,
+                   t.cantidadfundida AS piezas_fundidas,
+                   p.códigocliente AS cliente,
+                   IIF(c.nombrefantasía IS NULL OR c.nombrefantasía = '', c.nombrecliente, c.nombrefantasía) AS cliente_nombre
+            FROM (((((Trabajos t LEFT JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido)
+                LEFT JOIN NombreDePiezas np ON np.id = i.idpieza)
+                LEFT JOIN Pedidos p ON p.idpedido = i.idpedido)
+                LEFT JOIN Clientes c ON c.códigocliente = p.códigocliente)
+                LEFT JOIN Fundiciones f ON f.códfundición = t.códfundición)
+            WHERE ({condiciones}) {filtro_cliente} {filtro_pieza}
+        """, params)
+        for fila in candidatos:
+            registrados = set(_fundicion_cunos_de_ot(fila.pop("cuno")))
+            coincidencias = [codigo for codigo in cunos if codigo in registrados]
+            if coincidencias:
+                por_ot[fila["ot_id"]] = {**fila, "cunos": coincidencias}
+    resultados = sorted(por_ot.values(), key=lambda fila: fila["ot_id"], reverse=True)
+    clientes, piezas = {}, {}
+    if incluir_clientes:
+        clientes = _fundiciones_opciones_cliente(resultados)
+        cliente = cliente if cliente in clientes else None
+        if cliente:
+            resultados = [fila for fila in resultados if fila["cliente"] == cliente]
+        piezas = _fundiciones_opciones_pieza(resultados, cliente)
+        pieza = [id_pieza for id_pieza in pieza if id_pieza in piezas]
+        if pieza:
+            ids_piezas = set(pieza)
+            resultados = [fila for fila in resultados if fila["pieza_id"] in ids_piezas]
+    inicio = (page - 1) * page_size
+    total = len(resultados)
+    rows = resultados if impresion else resultados[inicio:inicio + page_size]
+    _fundiciones_indicadores_en_ot(rows)
+    resultado = {
+        "cuno": ", ".join(cunos), "cunos": cunos, "rows": rows,
+        "total": total, "page": page,
+        "pages": max(1, (total + page_size - 1) // page_size),
+    }
+    if incluir_clientes:
+        resultado.update(clientes=clientes, cliente=cliente, piezas=piezas,
+                         pieza=pieza[0] if pieza else None, piezas_aplicadas=pieza)
+    if incluir_resumen:
+        resultado["resumen"] = _fundiciones_resumen_cuno(resultados)
+    return resultado
+
+
+def _fundicion_produccion_access(codigos: list[str]) -> tuple[list[dict], list[str]]:
+    items = _consultar_ids_access("""
+        SELECT ip.códfundición AS colada, ip.iditemproducción, ip.idtrabajo AS ot_id,
+               ip.cantidadmoldeada, ip.cantidadaprobada,
                np.id as pieza_id, np.nombrepieza,
-               np.códigopiezapuestoporcliente as codigo_pieza
+               np.códigopiezapuestoporcliente as codigo_pieza, np.códdeagregados AS codigo_material
         FROM (ItemProducción ip
-            INNER JOIN PesosDePiezas pp ON ip.códpieza = pp.códpieza)
-            INNER JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
-        WHERE ip.códfundición = ?
-        GROUP BY ip.iditemproducción, ip.cantidadmoldeada, ip.cantidadaprobada,
-                 np.id, np.nombrepieza, np.códigopiezapuestoporcliente
-        ORDER BY np.nombrepieza
-    """, [fund_id])
+            LEFT JOIN PesosDePiezas pp ON ip.códpieza = pp.códpieza)
+            LEFT JOIN NombreDePiezas np ON pp.nombredepiezasid_ = np.id
+        WHERE ip.códfundición IN ({ids})
+        GROUP BY ip.códfundición, ip.iditemproducción, ip.idtrabajo, ip.cantidadmoldeada, ip.cantidadaprobada,
+                 np.id, np.nombrepieza, np.códigopiezapuestoporcliente, np.códdeagregados
+        ORDER BY ip.códfundición, ip.iditemproducción
+    """, codigos)
+    ordenes = _consultar_ids_access(f"""
+        SELECT t.códfundición AS colada, t.iditemproducción, t.iditemtrabajo AS ot_id, t.cuño AS cuno,
+               t.estadotrabajo AS ot_estado_cod,
+               IIF(t.códdeagregados IS NULL OR Trim(t.códdeagregados) = '', np.códdeagregados, t.códdeagregados) AS codigo_material,
+               t.cantidadfundida, t.cantidadaprobada, t.cantidadrechazada,
+               {_FUNDICIONES_ENTREGADAS_COLADA_ACCESS} AS cantidadentregada_colada,
+               np.id AS pieza_id, np.nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza
+        FROM (Trabajos t LEFT JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+            LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza
+        WHERE t.códfundición IN ({{ids}})
+    """, codigos)
+    por_ot = {}
+    por_posicion = {}
+    cunos_validos = set()
+    campos_pieza = ("pieza_id", "nombrepieza", "codigo_pieza")
+    for orden in ordenes:
+        orden["cunos"] = _fundicion_cunos_de_ot(orden.pop("cuno"))
+        cunos_validos.update(orden["cunos"])
+        por_ot[orden["ot_id"]] = orden
+        if orden["iditemproducción"]:
+            por_posicion.setdefault((orden["colada"], orden["iditemproducción"]), []).append(orden)
 
-    mat_rows = access_directo.ejecutar("""
-        SELECT m.norma as material_nombre,
+    ots_incluidas = set()
+    for item in items:
+        ot_id = item.pop("ot_id")
+        colada = item.pop("colada")
+        orden = por_ot.get(ot_id)
+        if not ot_id:
+            candidatas = por_posicion.get((colada, item["iditemproducción"]), [])
+            if len(candidatas) == 1:
+                orden = candidatas[0]
+        item.update(ot_id=None, ot_estado_cod=None, cunos=[], cantidadfundida=None, cantidadrechazada=None,
+                    cantidadentregada_colada=None)
+        if orden is None:
+            continue
+        item.update(ot_id=orden["ot_id"], ot_estado_cod=orden["ot_estado_cod"], cunos=orden["cunos"])
+        if orden["codigo_material"] not in (None, ""):
+            item["codigo_material"] = orden["codigo_material"]
+        if not item["pieza_id"]:
+            item.update((campo, orden[campo]) for campo in campos_pieza)
+        if orden["ot_id"] not in ots_incluidas:
+            item["cantidadfundida"] = orden["cantidadfundida"]
+            item["cantidadrechazada"] = orden["cantidadrechazada"]
+            item["cantidadentregada_colada"] = orden["cantidadentregada_colada"]
+            if not item["cantidadaprobada"] and orden["cantidadaprobada"] is not None:
+                item["cantidadaprobada"] = orden["cantidadaprobada"]
+            ots_incluidas.add(orden["ot_id"])
+
+    for orden in ordenes:
+        if orden["ot_id"] not in ots_incluidas:
+            orden.pop("colada")
+            items.append({**orden, "cantidadmoldeada": None})
+    items.sort(key=lambda item: ((item["nombrepieza"] or "").casefold(),
+                                 item["iditemproducción"] or 0, item["ot_id"] or 0))
+    cunos = sorted(cunos_validos, key=lambda codigo: (codigo[:2], int(codigo[2:]), codigo))
+    return items, cunos
+
+
+@app.get("/api/fundiciones/{fund_id}")
+def get_fundicion_detail(fund_id: str):
+    codigo_normal = fund_id.zfill(6) if fund_id.isascii() and fund_id.isdigit() else fund_id
+    variantes = _fundiciones_variantes_access([codigo_normal])
+    fechas = {r["fecha"] for r in variantes}
+    exacta = next((r for r in variantes if r["codigo"] == fund_id), None)
+    if not exacta and len(fechas) != 1:
+        raise HTTPException(404, f"Fundición {fund_id} no encontrada")
+    fecha = exacta["fecha"] if exacta else next(iter(fechas))
+    codigos = [r["codigo"] for r in variantes if r["fecha"] == fecha]
+    coladas = access_directo.ejecutar(f"""
+        SELECT f.codigo AS códfundición, f.fecha, f.hs_efectivas AS horastallerefectivos,
+               f.hs_agencia AS horastalleragencia, f.hs_no_productivas AS horasnoproductivas,
+               f.planillacerrada, f.planillaimpresa, f.kg_devol AS kgdevol, f.kg_scrap AS kgarenascrap,
+               f.nrocrisol, f.nrocampaña
+        FROM {_fundiciones_coladas_access()} f WHERE f.codigo_normal = ?
+    """, [codigo_normal])
+    fundicion = next((r for r in coladas if r["fecha"] == fecha), None)
+    if fundicion is None:
+        raise HTTPException(404, f"Fundición {fund_id} no encontrada")
+    fundicion["planillacerrada"] = bool(fundicion["planillacerrada"])
+    fundicion["planillaimpresa"] = bool(fundicion["planillaimpresa"])
+
+    items, cunos = _fundicion_produccion_access(codigos)
+    cantidades_entregadas = [r["cantidadentregada_colada"] for r in items if r["cantidadentregada_colada"] is not None]
+    cantidad_rechazada = [r for r in items if r["cantidadrechazada"] is not None]
+    rechazadas = sum(r["cantidadrechazada"] for r in cantidad_rechazada) if cantidad_rechazada else None
+    faltan_fundidas = any(r["cantidadrechazada"] > 0 and (r["cantidadfundida"] or 0) <= 0 for r in cantidad_rechazada)
+    fundidas = sum(r["cantidadfundida"] or 0 for r in items) if not faltan_fundidas else None
+
+    mat_rows = _consultar_ids_access("""
+        SELECT im.códfundición AS codigo_origen, m.norma as material_nombre,
                im.morfologíagrafito, im.matriz,
                im.carbono, im.silicio, im.manganeso, im.fósforo, im.azufre,
                im.valorresistencia, im.valoralargamiento, im.fechaaprobación
         FROM InformesMateriales im
         LEFT JOIN Materiales m ON im.códmaterial = CStr(m.especificaciónmaterial)
-        WHERE im.códfundición = ?
-    """, [fund_id])
+        WHERE im.códfundición IN ({ids})
+    """, codigos)
+    codigo_principal = fundicion["códfundición"]
+    material = next((r for r in mat_rows if r["codigo_origen"] == codigo_principal), mat_rows[0] if mat_rows else None)
+    if material:
+        material.pop("codigo_origen")
 
     return {
-        "fundicion": f_rows[0],
+        "fundicion": fundicion,
         "items": items,
-        "material": mat_rows[0] if mat_rows else None,
-        "raw": _raw("Fundiciones", "códfundición", fund_id),
+        "cunos": cunos,
+        "entregadas": sum(cantidades_entregadas) if cantidades_entregadas else None,
+        "rechazadas": rechazadas,
+        "pct_rechazo_colada": _fundiciones_pct_rechazo(rechazadas, fundidas),
+        "material": material,
+        "raw": _raw("Fundiciones", "códfundición", codigo_principal),
     }
 
 
@@ -6879,6 +7272,14 @@ def delete_sector(sector_id: int, admin: dict = Depends(_require_admin)):
         conn.close()
 
 
+_PERSONAL_FILTRO_BASE = """
+    (r.codigoresponsable BETWEEN 1 AND 2000 OR pe.access_id IS NOT NULL)
+    AND COALESCE(pe.sector, r.codsector) NOT IN (0, 99)
+    AND r.apellidoynombre NOT IN
+        ('-','NN','DbAdministrator','AgenciaTaller','AgenciaAdmin','IRAM','Batiplane')
+"""
+
+
 @app.get("/api/personal")
 def get_personal(
     hasta:        Optional[str] = Query(default=None),
@@ -6922,12 +7323,7 @@ def get_personal(
                 WHERE fecha LIKE ?
                 GROUP BY access_id
             ) aus ON aus.access_id = r.codigoresponsable
-            WHERE (r.codigoresponsable BETWEEN 1 AND 2000 OR pe.access_id IS NOT NULL)
-              AND COALESCE(pe.sector, r.codsector) NOT IN (0, 99)
-              AND r.apellidoynombre NOT IN
-                  ('-','NN','DbAdministrator','AgenciaTaller',
-                   'AgenciaAdmin','IRAM','Batiplane')
-              {wdev}
+            WHERE {_PERSONAL_FILTRO_BASE} {wdev}
             GROUP BY r.codigoresponsable
             ORDER BY r.apellidoynombre
         """, (f"{date_cls.today().year}-%",)).fetchall()
@@ -7731,7 +8127,7 @@ def get_trabajos(
                 t.códfundición as fundicion, t.iditemproducción as colada_pos, t.cuño as cuno, t.estadotrabajo,
                 p.códigocliente as codigo_cliente,
                 IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) as cliente_nombre,
-                np.nombrepieza, np.códigopiezapuestoporcliente as codigo_pieza,
+                np.id AS pieza_id, np.nombrepieza, np.códigopiezapuestoporcliente as codigo_pieza,
                 t.cantidadproducir, t.cantidadproducida, t.cantidadrechazada,
                 t.cantidadaprobada, t.cantidadentregada, t.obsot,
                 r1.apellidoynombreresponsable as responsable_confirmado,
@@ -7744,6 +8140,7 @@ def get_trabajos(
         conn = get_db()
         try:
             _cargar_responsables_access(conn)
+            alertas_por_pieza = _piezas_config_alertas_map(conn)
             toa_map, trn_map = {}, {}
             for r in conn.execute(
                 f"SELECT toa.trabajo_id, toa.operario_id, v.apellidoynombre AS operario_nombre "
@@ -7762,6 +8159,7 @@ def get_trabajos(
             for r in rows:
                 d = dict(r)
                 tid = d["iditemtrabajo"]
+                _aplicar_alertas_calidad_trabajo(d, alertas_por_pieza.get(d["pieza_id"]))
                 d["estado_label"] = est_desc.get(d["estadotrabajo"] or "", d["estadotrabajo"] or "")
                 directo = toa_map.get(tid)
                 d["operario_asignado"]    = directo["operario_nombre"] if directo else None
@@ -7887,6 +8285,10 @@ def get_trabajo_detail(trabajo_id: int):
         if not row:
             raise HTTPException(404, f"Trabajo {trabajo_id} no encontrado")
         d = dict(row)
+        config_alertas = conn.execute(
+            "SELECT pide_probeta_traccion, pide_dureza_lote FROM _piezas_config WHERE pieza_id = ?", (d["pieza_id"],),
+        ).fetchone()
+        _aplicar_alertas_calidad_trabajo(d, config_alertas)
         d["estado_label"] = est_desc.get(d["estadotrabajo"] or "", d["estadotrabajo"] or "")
         # moldeador_asignado_* solo importa mientras Access no cargo el responsable
         # real (código-responsable1, recien se completa al fundir) -- no lo
@@ -7948,8 +8350,7 @@ def get_trabajo_detail(trabajo_id: int):
 
 
 # ── Trabajos: carga de moldeo diario ────────────────────────────────────────
-# _produccion_moldeo es una tabla propia (no sincronizada desde Access, sobrevive
-# al sync igual que _personal_ausentismo): cajas moldeadas por operario/OT/día.
+# _produccion_moldeo registra cajas moldeadas por operario, OT y día en SQLite.
 # Access nunca capturó esto -- EstadisticaMoldeo solo tiene timestamps de inicio/
 # fin de moldeo por OT, sin cantidad ni operario.
 
@@ -8403,40 +8804,107 @@ def delete_produccion_moldeo(entry_id: int, user: dict = Depends(_get_auth_user)
 # como plantilla de un dia para el otro -- lo que cambia dia a dia es la
 # carga en _produccion_moldeo (grupo_id + cantidad_piezas por miembro), no el
 # conjunto en si.
+def _moldeo_grupos(conn: sqlite3.Connection, ordenes: Iterable[dict] = ()) -> list[dict]:
+    miembros_por_grupo: dict[int, list] = {}
+    for m in conn.execute("""
+        SELECT m.id, m.grupo_id, m.trabajo_id, g.creado_en
+        FROM _moldeo_grupo_ot m JOIN _moldeo_grupo g ON g.id = m.grupo_id
+        WHERE g.activo = 1
+        ORDER BY g.id, m.id
+    """):
+        miembros_por_grupo.setdefault(m["grupo_id"], []).append(m)
+    ids = {m["trabajo_id"] for miembros in miembros_por_grupo.values() for m in miembros}
+    cache: dict[int, dict | None] = {r["iditemtrabajo"]: r for r in ordenes}
+    faltantes = ids - cache.keys()
+    cache.update(dict.fromkeys(faltantes))
+    for r in _consultar_ids_access("""
+        SELECT iditemtrabajo, estadotrabajo, reemplazogenerado
+        FROM Trabajos WHERE iditemtrabajo IN ({ids})
+    """, faltantes):
+        cache[r["iditemtrabajo"]] = r
+    result = []
+    cambios = []
+    for grupo_id, miembros in miembros_por_grupo.items():
+        trabajo_ids = []
+        for m in miembros:
+            actual, estado = _moldeo_grupo_ot_actual(m["trabajo_id"], cache)
+            if actual != m["trabajo_id"]:
+                cambios.append((actual, m["id"], m["trabajo_id"]))
+            if estado in ("P", "I", "O", "C"):
+                trabajo_ids.append(actual)
+        if trabajo_ids:
+            result.append({"grupo_id": grupo_id, "trabajo_ids": trabajo_ids, "creado_en": miembros[0]["creado_en"]})
+    if cambios:
+        conn.executemany("UPDATE _moldeo_grupo_ot SET trabajo_id=? WHERE id=? AND trabajo_id=?", cambios)
+        conn.commit()
+    return result
+
+
 @app.get("/api/moldeo/grupos")
 def get_moldeo_grupos(user: dict = Depends(_get_auth_user)):
     conn = get_db()
     try:
-        miembros_por_grupo: dict[int, list] = {}
-        for m in conn.execute("""
-            SELECT m.id, m.grupo_id, m.trabajo_id, g.creado_en
-            FROM _moldeo_grupo_ot m JOIN _moldeo_grupo g ON g.id = m.grupo_id
-            WHERE g.activo = 1
-            ORDER BY g.id, m.id
-        """):
-            miembros_por_grupo.setdefault(m["grupo_id"], []).append(m)
-        ids = {m["trabajo_id"] for miembros in miembros_por_grupo.values() for m in miembros}
-        cache: dict[int, dict | None] = dict.fromkeys(ids)
-        for r in _consultar_ids_access("""
-            SELECT iditemtrabajo, estadotrabajo, reemplazogenerado
-            FROM Trabajos WHERE iditemtrabajo IN ({ids})
-        """, ids):
-            cache[r["iditemtrabajo"]] = r
-        result = []
-        cambios = []
-        for grupo_id, miembros in miembros_por_grupo.items():
-            trabajo_ids = []
-            for m in miembros:
-                actual, estado = _moldeo_grupo_ot_actual(m["trabajo_id"], cache)
-                if actual != m["trabajo_id"]:
-                    cambios.append((actual, m["id"], m["trabajo_id"]))
-                if estado in ("P", "I", "O", "C"):
-                    trabajo_ids.append(actual)
-            if trabajo_ids:
-                result.append({"grupo_id": grupo_id, "trabajo_ids": trabajo_ids, "creado_en": miembros[0]["creado_en"]})
-        conn.executemany("UPDATE _moldeo_grupo_ot SET trabajo_id=? WHERE id=? AND trabajo_id=?", cambios)
-        conn.commit()
-        return result
+        return _moldeo_grupos(conn)
+    finally:
+        conn.close()
+
+
+@app.get("/api/moldeo/preparacion")
+def get_moldeo_preparacion(fecha: date_cls, user: dict = Depends(_get_auth_user)):
+    estados = ("I", "P", "O", "C", "F")
+    ordenes = access_directo.ejecutar("""
+        SELECT t.iditemtrabajo, t.estadotrabajo, t.fechaprevista, t.origen, t.reemplazogenerado,
+               t.códigoresponsable1 AS responsable_confirmado_id,
+               r.apellidoynombreresponsable AS responsable_confirmado,
+               c.códigocliente AS cliente_id,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre,
+               np.id AS pieza_id, np.nombrepieza, np.códigopiezapuestoporcliente AS codigo_pieza
+        FROM (((((Trabajos t LEFT JOIN ItemDetallePedido i ON t.iditempedido = i.iditempedido)
+            LEFT JOIN Pedidos p ON i.idpedido = p.idpedido)
+            LEFT JOIN Clientes c ON p.códigocliente = c.códigocliente)
+            LEFT JOIN NombreDePiezas np ON i.idpieza = np.id)
+            LEFT JOIN Responsables r ON r.códigoresponsable = t.códigoresponsable1)
+        WHERE t.estadotrabajo IN ('I','P','O','C','F')
+        ORDER BY t.iditemtrabajo DESC
+    """)
+    por_estado = {estado: [] for estado in estados}
+    for orden in ordenes:
+        estado = orden["estadotrabajo"]
+        if estado in por_estado and orden["cliente_id"] is not None and orden["pieza_id"] is not None:
+            por_estado[estado].append(orden)
+    # Mantiene las primeras 200 OT por estado, como el listado anterior.
+    filas_ot = [r for estado in estados for r in por_estado[estado][:200]]
+    origenes = {
+        r["iditemtrabajo"]: r["origen"] for r in ordenes
+        if r["estadotrabajo"] in estados[:-1] and r["origen"]
+    }
+    conn = get_db()
+    try:
+        _cargar_responsables_access(conn)
+        operarios = [dict(r) for r in conn.execute(f"""
+            SELECT r.codigoresponsable AS id, r.apellidoynombre AS nombre, COALESCE(pe.sector, r.codsector) AS sector
+            FROM temp._v_responsables r LEFT JOIN _personal_ext pe ON pe.access_id = r.codigoresponsable
+            WHERE {_PERSONAL_FILTRO_BASE} AND COALESCE(pe.sector, r.codsector) < 2
+            ORDER BY r.apellidoynombre
+        """)]
+        for tabla in ("_trabajo_responsable_moldeo", "_trabajo_responsables_noyos"):
+            _moldeo_heredar_responsables_si_corresponde(conn, origenes, tabla)
+            conn.commit()
+        _trabajo_oculto_purgar_cambiados(conn)
+        cargas = _moldeo_rows_enriquecidas(conn, "WHERE m.fecha = ? ORDER BY m.id DESC", [fecha.isoformat()])
+        return {
+            "ordenes": filas_ot,
+            "operarios": operarios,
+            "ocultas": [r["trabajo_id"] for r in conn.execute("SELECT trabajo_id FROM _trabajo_oculto")],
+            "ayudantes": _moldeo_roster(conn, "_trabajo_ayudante"),
+            "responsables_moldeo": _moldeo_roster(conn, "_trabajo_responsable_moldeo"),
+            "responsables_noyos": _moldeo_roster(conn, "_trabajo_responsables_noyos"),
+            "grupos": _moldeo_grupos(conn, ordenes),
+            "con_carga": [r["trabajo_id"] for r in conn.execute(
+                "SELECT DISTINCT trabajo_id FROM _produccion_moldeo WHERE trabajo_id IS NOT NULL"
+            )],
+            "cargas": [_moldeo_dict(r) for r in cargas],
+        }
     finally:
         conn.close()
 
@@ -8727,7 +9195,7 @@ async def post_trabajo_responsable_moldeo(trabajo_id: int, req: Request, user: d
         # los reemplazos para moldear que Access genera naciendo directo en
         # 'O' o en 'C' (nunca pasan por 'I'), y Cargar moldeo ya los muestra --
         # sin esto, "Guardar" fallaba porque no se les podía asignar
-        # responsable (ver estado=O/estado=C en _moldeoTraerRosterOTs, frontend).
+        # responsable.
         if (t["estadotrabajo"] or "").upper() not in ("P", "I", "O", "C"):
             raise HTTPException(400, "Solo se pueden agregar responsables de moldeo a una OT en estado Inicial, Programado, Impreso o Confirmado")
 
@@ -8885,6 +9353,352 @@ def get_moldeo_responsables_noyos(user: dict = Depends(_get_auth_user)):
 # nunca encuentra nada aunque la persona sí haya trabajado ese período. El
 # resto de la app (get_personal) ya suma esta tabla por rango/mes, nunca por
 # día exacto, así que esto sigue el mismo criterio.
+
+_MOLDEO_HORAS_JORNADA = 8.5
+_MOLDEO_TAREAS_CAJA = ("cajas_cerradas", "cajas_sin_cerrar")
+
+
+def _moldeo_grupo_tarea(tarea: str) -> str:
+    return "cajas" if tarea in _MOLDEO_TAREAS_CAJA else tarea
+
+
+@dataclass
+class _MoldeoEstimacion:
+    horas_por_tarea: Counter = field(default_factory=Counter)
+    cantidad_por_tarea: Counter = field(default_factory=Counter)
+    dias_carga: set[str] = field(default_factory=set)
+    dias_historial_cajas: set[str] = field(default_factory=set)
+
+    def acumular(self, otra: "_MoldeoEstimacion") -> None:
+        self.horas_por_tarea.update(otra.horas_por_tarea)
+        self.cantidad_por_tarea.update(otra.cantidad_por_tarea)
+        self.dias_carga.update(otra.dias_carga)
+        self.dias_historial_cajas.update(otra.dias_historial_cajas)
+
+
+def _moldeo_ajustar_ritmos(jornadas: list[tuple[str, Counter]]) -> tuple[dict, dict, dict]:
+    """Ajusta tiempos positivos por perfil a partir de las cantidades de cada jornada."""
+    referencias = defaultdict(list)
+    dias = defaultdict(set)
+    for dia, cantidades in jornadas:
+        por_grupo = Counter()
+        tareas = set()
+        for perfil, cantidad in cantidades.items():
+            tarea = perfil[0]
+            tareas.add(tarea)
+            por_grupo[_moldeo_grupo_tarea(tarea)] += cantidad
+            dias[perfil].add(dia)
+        for tarea in tareas:
+            cantidad = por_grupo[_moldeo_grupo_tarea(tarea)]
+            referencias[tarea].append(1 / (len(por_grupo) * cantidad))
+
+    base = {tipo: median(valores) for tipo, valores in referencias.items()}
+    observaciones = defaultdict(list)
+    residuos = []
+    for _, cantidades in jornadas:
+        pesos = {perfil: cantidad * base[perfil[0]] for perfil, cantidad in cantidades.items()}
+        total = sum(pesos.values())
+        indice = len(residuos)
+        residuos.append(1 - total)
+        peso_dia = 1 / max(1, total)
+        for perfil, peso in pesos.items():
+            if len(dias[perfil]) >= 2:
+                observaciones[perfil].append((indice, peso, peso_dia))
+
+    # Mínimos cuadrados por coordenadas. Se ajusta un multiplicador sobre el
+    # tiempo típico de cada tarea. La penalización evita asignar ritmos extremos
+    # con poca información o separar perfiles que siempre aparecen en igual proporción.
+    factores = dict.fromkeys(observaciones, 1.0)
+    penalizaciones = {
+        perfil: (0.025 + 0.10 / len(dias[perfil])) * sum(x * peso for _, x, peso in valores)
+        for perfil, valores in observaciones.items()
+    }
+    denominadores = {
+        perfil: penalizaciones[perfil] + sum(x * x * peso for _, x, peso in valores)
+        for perfil, valores in observaciones.items()
+    }
+    for _ in range(300):
+        mayor_cambio = 0.0
+        for perfil, valores in observaciones.items():
+            anterior = factores[perfil]
+            ajuste = (sum(residuos[i] * x * peso for i, x, peso in valores)
+                      - penalizaciones[perfil] * (anterior - 1)) / denominadores[perfil]
+            cambio = max(0.05, anterior + ajuste) - anterior
+            factores[perfil] += cambio
+            mayor_cambio = max(mayor_cambio, abs(cambio))
+            for i, x, _ in valores:
+                residuos[i] -= x * cambio
+        if mayor_cambio < 0.0001:
+            break
+    ritmos = {perfil: base[perfil[0]] * factor for perfil, factor in factores.items()}
+    return ritmos, base, dias
+
+
+def _moldeo_preparar_jornadas(
+    conn: sqlite3.Connection, filtro: str | None = None, params: Sequence = (), periodo: str = "date(m.fecha)",
+    incluir_proporciones: bool = False,
+) -> tuple[list[tuple[str, Counter]], dict, dict]:
+    jornadas = defaultdict(list)
+    for fila in conn.execute(f"""
+        SELECT date(m.fecha) AS dia, {periodo} AS periodo, m.operario_id, m.trabajo_id,
+               m.pieza_id, m.cantidad_cajas, m.cajas_sin_cerrar, m.cantidad_noyos, m.cantidad_piezas, m.grupo_id,
+               CASE WHEN ({filtro or '0'}) THEN 1 ELSE 0 END AS incluir,
+               CASE WHEN json_valid(m.conjunto_datos)
+                    THEN json_extract(m.conjunto_datos, '$.ots[0].trabajo_id') END AS ot_ancla
+        FROM _produccion_moldeo m
+        WHERE date(m.fecha) IS NOT NULL
+        ORDER BY dia, m.operario_id, m.id
+    """, params):
+        jornadas[(fila["dia"], fila["periodo"], fila["operario_id"])].append(fila)
+
+    if filtro is not None and not any(filas[0]["incluir"] for filas in jornadas.values()):
+        return [], {}, {}
+
+    trabajos = {
+        r["iditemtrabajo"]: r for r in _consultar_ids_access("""
+            SELECT t.iditemtrabajo, t.estadotrabajo, i.idpieza AS pieza_id
+            FROM Trabajos t INNER JOIN ItemDetallePedido i ON i.iditempedido = t.iditempedido
+            WHERE t.iditemtrabajo IN ({ids}) AND i.idpieza IS NOT NULL
+        """, {r["trabajo_id"] for filas in jornadas.values() for r in filas if r["trabajo_id"] is not None})
+    }
+
+    def identificar_pieza(destino):
+        trabajo_id, pieza_id = destino
+        id_pieza = trabajos.get(trabajo_id, {}).get("pieza_id", pieza_id)
+        return ("pieza", id_pieza) if id_pieza is not None else ("ot", trabajo_id)
+
+    historial = []
+    seleccionadas = {}
+    hoy = date_cls.today().isoformat()
+    for clave, filas in jornadas.items():
+        # La primera OT de la foto histórica es el ancla donde se cargaron las cajas.
+        cajas_con_ot = {
+            r["trabajo_id"] for r in filas
+            if r["trabajo_id"] and ((r["cantidad_cajas"] or 0) + (r["cajas_sin_cerrar"] or 0)) > 0
+        }
+        piezas_por_ancla = defaultdict(Counter)
+        for r in filas:
+            if r["ot_ancla"] in cajas_con_ot and (r["cantidad_piezas"] or 0) > 0:
+                piezas_por_ancla[r["ot_ancla"]][(r["trabajo_id"], r["pieza_id"])] += r["cantidad_piezas"]
+
+        operaciones = []
+        cantidades = Counter()
+        totales_por_grupo = Counter()
+        for r in filas:
+            destino = (r["trabajo_id"], r["pieza_id"])
+            pieza = identificar_pieza(destino)
+            cerradas = r["cantidad_cajas"] or 0
+            sin_cerrar = r["cajas_sin_cerrar"] or 0
+            if cerradas > 0 or sin_cerrar > 0:
+                reparto = piezas_por_ancla.get(r["trabajo_id"])
+                molde = ("conjunto", tuple(sorted(identificar_pieza(d) for d in reparto))) if reparto else pieza
+                for tarea, cantidad in zip(_MOLDEO_TAREAS_CAJA, (cerradas, sin_cerrar)):
+                    if cantidad > 0:
+                        operaciones.append(((tarea, molde), cantidad, reparto or {destino: 1}))
+            if (r["cantidad_noyos"] or 0) > 0:
+                operaciones.append((("noyos", pieza), r["cantidad_noyos"], {destino: 1}))
+            if (r["cantidad_piezas"] or 0) > 0 and r["ot_ancla"] not in cajas_con_ot:
+                operaciones.append((("piezas", pieza), r["cantidad_piezas"], {destino: 1}))
+
+        for perfil, cantidad, _ in operaciones:
+            cantidades[perfil] += cantidad
+            totales_por_grupo[_moldeo_grupo_tarea(perfil[0])] += cantidad
+        if not cantidades:
+            continue
+        # La jornada actual puede estar cargada a medias. Se estima con el
+        # historial, y sus cantidades entran al ajuste al día siguiente.
+        if clave[0] < hoy:
+            historial.append((clave[0], cantidades))
+        if filas[0]["incluir"]:
+            seleccionadas[clave] = (operaciones, totales_por_grupo)
+
+    proporciones = _moldeo_proporciones_noyos(jornadas, trabajos, hoy) if incluir_proporciones else {}
+    return historial, seleccionadas, proporciones
+
+
+def _moldeo_proporciones_noyos(jornadas: dict, trabajos: dict, hoy: str) -> dict:
+    """Relaciona cajas y noyos registrados en la misma OT cumplida y sin conjuntos."""
+    cumplidas = {ot for ot, trabajo in trabajos.items()
+                 if (trabajo["estadotrabajo"] or "").strip().upper() in ("K", "D")}
+    compartidas = {ot for filas in jornadas.values() for fila in filas if fila["ot_ancla"] is not None or fila["grupo_id"] is not None
+                   for ot in (fila["ot_ancla"], fila["trabajo_id"])}
+    por_ot = defaultdict(Counter)
+    for (dia, _, _), filas in jornadas.items():
+        if dia >= hoy:
+            continue
+        for fila in filas:
+            ot = fila["trabajo_id"]
+            if ot in cumplidas and ot not in compartidas:
+                por_ot[ot]["cajas"] += fila["cantidad_cajas"] or 0
+                por_ot[ot]["noyos"] += fila["cantidad_noyos"] or 0
+    por_pieza = defaultdict(list)
+    for ot, cantidades in por_ot.items():
+        if cantidades["cajas"] > 0 and cantidades["noyos"] > 0:
+            por_pieza[trabajos[ot]["pieza_id"]].append(cantidades["noyos"] / cantidades["cajas"])
+    return {pieza: (median(valores), len(valores)) for pieza, valores in por_pieza.items()}
+
+
+def _moldeo_tiempos_por_pieza(conn: sqlite3.Connection) -> dict[int, dict]:
+    historial, _, proporciones = _moldeo_preparar_jornadas(conn, incluir_proporciones=True)
+    ritmos, _, dias = _moldeo_ajustar_ritmos(historial)
+    minutos_jornada = _MOLDEO_HORAS_JORNADA * 60
+    por_pieza = {}
+    ids = {pieza_id for tarea, (clase, pieza_id) in dias if clase == "pieza" and tarea in ("cajas_cerradas", "noyos")}
+    for pieza_id in ids:
+        pieza = ("pieza", pieza_id)
+        caja = ritmos.get(("cajas_cerradas", pieza))
+        noyo = ritmos.get(("noyos", pieza))
+        noyos_por_caja, ots = proporciones.get(pieza_id, (None, 0))
+        por_pieza[pieza_id] = {
+            "minutos_caja": round(caja * minutos_jornada, 2) if caja is not None else None,
+            "dias_caja": len(dias.get(("cajas_cerradas", pieza), ())),
+            "minutos_noyo": round(noyo * minutos_jornada, 2) if noyo is not None else None,
+            "dias_noyo": len(dias.get(("noyos", pieza), ())),
+            "noyos_por_caja": round(noyos_por_caja, 2) if noyos_por_caja is not None else None,
+            "ots_con_noyos": ots,
+            "minutos_caja_con_noyos": round((caja + noyo * noyos_por_caja) * minutos_jornada, 2)
+            if caja is not None and noyo is not None and noyos_por_caja is not None else None,
+        }
+    return por_pieza
+
+
+def _moldeo_estimacion_por_destino(
+    conn: sqlite3.Connection, filtro: str, params: Sequence, periodo: str = "date(m.fecha)",
+    detalle_ot: int | None = None,
+) -> tuple[dict[tuple, _MoldeoEstimacion], list[dict]]:
+    """Reparte jornadas completas usando los ritmos obtenidos del historial común."""
+    historial, seleccionadas, _ = _moldeo_preparar_jornadas(conn, filtro, params, periodo)
+    estimaciones = defaultdict(_MoldeoEstimacion)
+    calculo = []
+    if not seleccionadas:
+        return estimaciones, calculo
+    ritmos, base, dias_historial = _moldeo_ajustar_ritmos(historial)
+    minutos_jornada = _MOLDEO_HORAS_JORNADA * 60
+    for (dia, etiqueta, operario_id), (operaciones, totales_por_grupo) in seleccionadas.items():
+        hay_historial = any(perfil in ritmos for perfil, *_ in operaciones)
+        tasas = []
+        for perfil, cantidad, _ in operaciones:
+            tarea = perfil[0]
+            grupo = _moldeo_grupo_tarea(tarea)
+            reparto_simple = 1 / (len(totales_por_grupo) * totales_por_grupo[grupo])
+            if perfil in ritmos:
+                ritmo, fuente = ritmos[perfil], "historial"
+            elif hay_historial and tarea in base:
+                ritmo, fuente = base[tarea], "referencia_tarea"
+            else:
+                ritmo, fuente = reparto_simple, "cantidades"
+            tasas.append((ritmo, fuente, cantidad * ritmo))
+
+        peso_total = sum(peso for _, _, peso in tasas)
+        horas_por_peso = _MOLDEO_HORAS_JORNADA / peso_total
+        trazar = detalle_ot is not None and any(
+            ot == detalle_ot for _, _, reparto in operaciones for ot, _ in reparto
+        )
+        detalle_cargas = []
+        for (perfil, unidades, reparto), (ritmo, fuente, peso) in zip(operaciones, tasas):
+            tarea = perfil[0]
+            total_piezas = sum(reparto.values())
+            for destino, cantidad in reparto.items():
+                estimacion = estimaciones[(etiqueta, operario_id, *destino)]
+                fraccion = cantidad / total_piezas
+                horas = peso * horas_por_peso * fraccion
+                atribuidas = unidades * fraccion
+                estimacion.horas_por_tarea[tarea] += horas
+                estimacion.cantidad_por_tarea[tarea] += atribuidas
+                estimacion.dias_carga.add(dia)
+                if tarea in _MOLDEO_TAREAS_CAJA:
+                    estimacion.dias_historial_cajas.update(dias_historial.get(perfil, ()))
+                if trazar:
+                    detalle_cargas.append({
+                        "trabajo_id": destino[0], "pieza_id": destino[1], "tarea": tarea,
+                        "cantidad": unidades, "cantidad_atribuida": atribuidas,
+                        "piezas_atribuidas": cantidad if fraccion < 1 else None,
+                        "piezas_conjunto": total_piezas if fraccion < 1 else None,
+                        "minutos_referencia_unidad": ritmo * minutos_jornada,
+                        "minutos_referencia": peso * fraccion * minutos_jornada,
+                        "fuente": fuente, "dias_historial": len(dias_historial.get(perfil, ())),
+                        "horas": horas,
+                    })
+        if trazar:
+            calculo.append({"fecha": dia, "operario_id": operario_id,
+                            "minutos_referencia_total": peso_total * minutos_jornada,
+                            "cargas": detalle_cargas})
+    return estimaciones, calculo
+
+
+def _moldeo_resumir_estimacion(estimacion: _MoldeoEstimacion) -> dict:
+    horas = sum(estimacion.horas_por_tarea.values())
+    horas_cajas = sum(estimacion.horas_por_tarea[tarea] for tarea in _MOLDEO_TAREAS_CAJA)
+    cerradas = estimacion.cantidad_por_tarea["cajas_cerradas"]
+    return {
+        "horas": round(horas, 2),
+        "jornadas": round(horas / _MOLDEO_HORAS_JORNADA, 2),
+        "horas_cajas": round(horas_cajas, 2),
+        "cajas_cerradas": round(cerradas, 2),
+        "cajas_por_hora": round(cerradas / horas_cajas, 2) if horas_cajas else None,
+        "dias_carga": len(estimacion.dias_carga),
+        "dias_historial_cajas": len(estimacion.dias_historial_cajas),
+        "tareas": {tarea: {"horas": round(tiempo, 2), "cantidad": round(estimacion.cantidad_por_tarea[tarea], 2)}
+                   for tarea, tiempo in estimacion.horas_por_tarea.items()},
+    }
+
+
+def _moldeo_carga_ots(conn: sqlite3.Connection, ids: set[int], detalle_ot: int | None = None) -> tuple[dict, list]:
+    parametros = ",".join("?" for _ in ids)
+    # Incluye las demás OT y el stock de esos días para repartir la jornada completa.
+    estimaciones, calculo = _moldeo_estimacion_por_destino(
+        conn, f"date(m.fecha) IN (SELECT date(fecha) FROM _produccion_moldeo WHERE trabajo_id IN ({parametros}))", tuple(ids),
+        detalle_ot=detalle_ot,
+    )
+    acumuladas = defaultdict(_MoldeoEstimacion)
+    for (_, _, trabajo_id, _), estimacion in estimaciones.items():
+        if trabajo_id in ids:
+            acumuladas[trabajo_id].acumular(estimacion)
+    totales = {trabajo_id: _moldeo_resumir_estimacion(estimacion)
+               for trabajo_id, estimacion in acumuladas.items()}
+    return totales, calculo
+
+
+@app.get("/api/moldeo/carga_ots")
+def get_moldeo_carga_ots(
+    ot: list[Annotated[int, Field(ge=1)]] = Query(min_length=1, max_length=200),
+    user: dict = Depends(_get_auth_user),
+):
+    conn = get_db()
+    try:
+        totales, _ = _moldeo_carga_ots(conn, set(ot))
+        return totales
+    finally:
+        conn.close()
+
+
+@app.get("/api/moldeo/carga_ots/{trabajo_id}/calculo")
+def get_moldeo_calculo_ot(trabajo_id: int, user: dict = Depends(_get_auth_user)):
+    conn = get_db()
+    try:
+        totales, jornadas = _moldeo_carga_ots(conn, {trabajo_id}, detalle_ot=trabajo_id)
+        if not jornadas:
+            return {"total": None, "jornada_horas": _MOLDEO_HORAS_JORNADA, "jornadas": []}
+        _cargar_responsables_access(conn)
+        operarios = {r["codigoresponsable"]: r["apellidoynombre"] for r in conn.execute(
+            "SELECT codigoresponsable, apellidoynombre FROM temp._v_responsables"
+        )}
+    finally:
+        conn.close()
+
+    cargas = [c for jornada in jornadas for c in jornada["cargas"]]
+    trabajos, piezas = _moldeo_referencias_access(
+        {c["trabajo_id"] for c in cargas if c["trabajo_id"] is not None},
+        {c["pieza_id"] for c in cargas if c["pieza_id"] is not None},
+    )
+    for carga in cargas:
+        referencia = trabajos.get(carga["trabajo_id"]) or piezas.get(carga["pieza_id"], {})
+        carga["pieza"] = referencia.get("nombrepieza")
+    for jornada in jornadas:
+        jornada["operario"] = operarios.get(jornada["operario_id"])
+    return {"pieza": trabajos.get(trabajo_id, {}).get("nombrepieza"), "total": totales.get(trabajo_id),
+            "jornada_horas": _MOLDEO_HORAS_JORNADA, "jornadas": jornadas}
+
 
 def _moldeo_periodo_partes(periodo: str, anchor: Optional[str] = None) -> tuple:
     """Devuelve (periodo_label, expr_agrupamiento, desde_sql, hasta_sql,
@@ -9393,16 +10207,18 @@ def get_horas_ultima_carga(user: dict = Depends(_get_auth_user)):
 
 
 @app.get("/api/moldeo/productividad")
-def get_moldeo_productividad(user: dict = Depends(_get_auth_user)):
+def get_moldeo_productividad(
+    horas: Literal["jornada", "registradas"] = Query("registradas"),
+    user: dict = Depends(_get_auth_user),
+):
     conn = get_db()
     try:
         _cargar_responsables_access(conn)
         _cargar_datos_productividad(conn)
-        operarios = conn.execute("SELECT DISTINCT operario_id FROM _produccion_moldeo").fetchall()
         fechas = conn.execute("""
             SELECT DISTINCT operario_id, substr(fecha, 1, 7) AS mes
             FROM _produccion_moldeo WHERE strftime('%Y-%m', fecha) IS NOT NULL
-        """).fetchall()
+        """).fetchall() if horas == "registradas" else []
         horas_por_operario: dict[int, float] = {}
         if fechas:
             meses_con_carga = {(r["operario_id"], r["mes"]) for r in fechas}
@@ -9418,20 +10234,19 @@ def get_moldeo_productividad(user: dict = Depends(_get_auth_user)):
                 op_id = r["id"]
                 if (op_id, r["mes"]) in meses_con_carga:
                     horas_por_operario[op_id] = horas_por_operario.get(op_id, 0) + r["horas"]
-        result = []
-        for row in operarios:
-            op_id = row["operario_id"]
-            nombre_row = conn.execute(
-                "SELECT apellidoynombre FROM temp._v_responsables WHERE codigoresponsable=?", (op_id,)
-            ).fetchone()
-            nombre = nombre_row["apellidoynombre"] if nombre_row else f"#{op_id}"
-
-            totales = conn.execute(f"""
-                SELECT COALESCE(SUM(m.cantidad_cajas), 0) as total,
+        totales_por_operario = conn.execute("""
+                SELECT m.operario_id, v.apellidoynombre AS operario_nombre,
+                       COUNT(DISTINCT date(m.fecha)) AS dias_con_carga,
+                       COALESCE(SUM(m.cantidad_cajas), 0) as total,
                        COALESCE(SUM(CASE WHEN strftime('%Y-%m', m.fecha) = strftime('%Y-%m', 'now')
                                           THEN m.cantidad_cajas END), 0) as mes,
                        COALESCE(SUM(CASE WHEN strftime('%Y', m.fecha) = strftime('%Y', 'now')
                                           THEN m.cantidad_cajas END), 0) as anio,
+                       COALESCE(SUM(m.cantidad_noyos), 0) AS noyos_total,
+                       COALESCE(SUM(CASE WHEN strftime('%Y-%m', m.fecha) = strftime('%Y-%m', 'now')
+                                          THEN m.cantidad_noyos END), 0) AS noyos_mes,
+                       COALESCE(SUM(CASE WHEN strftime('%Y', m.fecha) = strftime('%Y', 'now')
+                                          THEN m.cantidad_noyos END), 0) AS noyos_anio,
                        COALESCE(SUM(m.cajas_sin_cerrar), 0) as sc_total,
                        COALESCE(SUM(CASE WHEN strftime('%Y-%m', m.fecha) = strftime('%Y-%m', 'now')
                                           THEN m.cajas_sin_cerrar END), 0) as sc_mes,
@@ -9445,16 +10260,23 @@ def get_moldeo_productividad(user: dict = Depends(_get_auth_user)):
                        SUM(CASE WHEN mk.kg IS NULL THEN 1 ELSE 0 END) as sin_peso
                 FROM _produccion_moldeo m
                 LEFT JOIN temp.moldeo_kg mk ON mk.entrada_id = m.id
-                WHERE m.operario_id = ?
-            """, (op_id,)).fetchone()
-
-            horas = horas_por_operario.get(op_id, 0)
+                LEFT JOIN temp._v_responsables v ON v.codigoresponsable = m.operario_id
+                GROUP BY m.operario_id, v.apellidoynombre
+        """).fetchall()
+        result = []
+        for totales in totales_por_operario:
+            op_id = totales["operario_id"]
+            dias = totales["dias_con_carga"]
+            horas_calculadas = dias * _MOLDEO_HORAS_JORNADA if horas == "jornada" else horas_por_operario.get(op_id, 0)
             result.append({
                 "operario_id": op_id,
-                "operario_nombre": nombre,
+                "operario_nombre": totales["operario_nombre"] or f"#{op_id}",
                 "total_cajas": totales["total"],
                 "cajas_mes_actual": totales["mes"],
                 "cajas_anio_actual": totales["anio"],
+                "total_noyos": totales["noyos_total"],
+                "noyos_mes_actual": totales["noyos_mes"],
+                "noyos_anio_actual": totales["noyos_anio"],
                 "total_cajas_sin_cerrar": totales["sc_total"],
                 "cajas_sin_cerrar_mes_actual": totales["sc_mes"],
                 "cajas_sin_cerrar_anio_actual": totales["sc_anio"],
@@ -9462,9 +10284,11 @@ def get_moldeo_productividad(user: dict = Depends(_get_auth_user)):
                 "kg_mes_actual": totales["kg_mes"],
                 "kg_anio_actual": totales["kg_anio"],
                 "cargas_sin_peso": totales["sin_peso"],
-                "horas_en_meses_con_carga": horas,
-                "productividad": round(totales["total"] / horas, 2) if horas else None,
-                "productividad_kg": round(totales["kg_total"] / horas, 2) if horas and totales["kg_total"] else None,
+                "dias_con_carga": dias,
+                "horas_en_meses_con_carga": horas_calculadas,
+                "productividad": round(totales["total"] / horas_calculadas, 2) if horas_calculadas else None,
+                "productividad_noyos": round(totales["noyos_total"] / horas_calculadas, 2) if horas_calculadas else None,
+                "productividad_kg": round(totales["kg_total"] / horas_calculadas, 2) if horas_calculadas and totales["kg_total"] else None,
             })
         result.sort(key=lambda r: r["total_cajas"], reverse=True)
         return result
@@ -9477,6 +10301,7 @@ def get_moldeo_productividad_operario(
     operario_id: int,
     periodo: str = Query("mensual"),
     anchor: Optional[str] = Query(default=None),
+    horas: Literal["jornada", "registradas"] = Query("registradas"),
     user: dict = Depends(_get_auth_user),
 ):
     try:
@@ -9493,6 +10318,7 @@ def get_moldeo_productividad_operario(
             SELECT {expr} as periodo, SUM(m.cantidad_cajas) as cajas,
                    SUM(m.cajas_sin_cerrar) as cajas_sin_cerrar,
                    SUM(m.cantidad_noyos) as noyos,
+                   COUNT(DISTINCT date(m.fecha)) AS dias_con_carga,
                    ROUND(SUM(mk.kg), 1) as kg
             FROM _produccion_moldeo m
             LEFT JOIN temp.moldeo_kg mk ON mk.entrada_id = m.id
@@ -9510,7 +10336,7 @@ def get_moldeo_productividad_operario(
             FROM HorasPorFecha
             WHERE códigoresponsable = ? AND horastrabajadas > 0 AND fecha >= CDate(?) {filtro_hasta}
             GROUP BY Format(fecha, 'yyyy-mm-dd')
-        """, params_horas)
+        """, params_horas) if horas == "registradas" else []
         horas_map: dict[str, float] = {}
         for r in horas_rows:
             # Usa los mismos períodos que las cargas, incluida la semana 00.
@@ -9533,7 +10359,7 @@ def get_moldeo_productividad_operario(
         # pero evita mezclar piezas distintas de moldeo "sin OT" bajo un
         # mismo trabajo_id=NULL.
         detalle_rows = conn.execute(f"""
-            SELECT {expr} as periodo, m.trabajo_id,
+            SELECT {expr} as periodo, m.trabajo_id, m.pieza_id,
                    SUM(m.cantidad_cajas) as cajas,
                    SUM(m.cantidad_noyos) as noyos,
                    SUM(m.cajas_sin_cerrar) as cajas_sin_cerrar,
@@ -9544,8 +10370,11 @@ def get_moldeo_productividad_operario(
             WHERE m.operario_id = ?{filtro_m}
             GROUP BY periodo, m.trabajo_id, m.pieza_id ORDER BY periodo
         """, (operario_id,)).fetchall()
+        estimaciones, _ = _moldeo_estimacion_por_destino(conn, f"m.operario_id = ?{filtro_m}", (operario_id,), expr)
         detalle_map = {}
         for r in detalle_rows:
+            clave = (r["periodo"], operario_id, r["trabajo_id"], r["pieza_id"])
+            estimacion = _moldeo_resumir_estimacion(estimaciones[clave])
             detalle_map.setdefault(r["periodo"], []).append({
                 "trabajo_id": r["trabajo_id"],
                 "cajas": r["cajas"] or 0,
@@ -9556,6 +10385,12 @@ def get_moldeo_productividad_operario(
                 # mismo conjunto (la que tiene cajas/noyos > 0 acá al lado) -- no
                 # se suma a cajas, son unidades distintas.
                 "piezas": r["piezas"] or 0,
+                "horas_estimadas": estimacion["horas"],
+                "horas_cajas": estimacion["horas_cajas"],
+                "cajas_cerradas": estimacion["cajas_cerradas"],
+                "cajas_por_hora": estimacion["cajas_por_hora"],
+                "dias_historial_cajas": estimacion["dias_historial_cajas"],
+                "tareas": estimacion["tareas"],
                 "nombrepieza": r["nombrepieza"],
                 "cliente_nombre": r["cliente_nombre"],
             })
@@ -9564,16 +10399,20 @@ def get_moldeo_productividad_operario(
         for r in cajas_rows:
             cajas = r["cajas"] or 0
             kg = r["kg"] or 0
-            horas = horas_map.get(r["periodo"], 0)
+            noyos = r["noyos"] or 0
+            dias = r["dias_con_carga"]
+            horas_calculadas = dias * _MOLDEO_HORAS_JORNADA if horas == "jornada" else horas_map.get(r["periodo"], 0)
             buckets.append({
                 "periodo": r["periodo"],
                 "cajas": cajas,
                 "cajas_sin_cerrar": r["cajas_sin_cerrar"] or 0,
-                "noyos": r["noyos"] or 0,
+                "noyos": noyos,
                 "kg": kg,
-                "horas": horas,
-                "productividad": round(cajas / horas, 2) if horas else None,
-                "productividad_kg": round(kg / horas, 2) if horas and kg else None,
+                "dias_con_carga": dias,
+                "horas": horas_calculadas,
+                "productividad": round(cajas / horas_calculadas, 2) if horas_calculadas else None,
+                "productividad_noyos": round(noyos / horas_calculadas, 2) if horas_calculadas else None,
+                "productividad_kg": round(kg / horas_calculadas, 2) if horas_calculadas and kg else None,
                 "detalle": detalle_map.get(r["periodo"], []),
             })
 
@@ -9594,7 +10433,8 @@ def get_moldeo_productividad_operario(
                 elif i < 5:
                     rellenado.append({
                         "periodo": etiqueta, "cajas": 0, "cajas_sin_cerrar": 0, "noyos": 0,
-                        "kg": 0, "horas": 0, "productividad": None, "productividad_kg": None,
+                        "kg": 0, "dias_con_carga": 0, "horas": 0,
+                        "productividad": None, "productividad_noyos": None, "productividad_kg": None,
                         "detalle": [],
                     })
             buckets = rellenado
@@ -9662,70 +10502,81 @@ def _trabajo_oculto_purgar_cambiados(conn: sqlite3.Connection) -> None:
 # la generó puede haber producido casi todo el pedido ya. Mismo shape que
 # _moldeo_asignacion_heredada, cadena hacia atrás vía origen, pero sumando
 # en vez de devolver el primer valor que encuentra.
-def _trabajo_cadena_cantidad_producida(conn: sqlite3.Connection, trabajo_id: int, max_saltos: int = 20) -> int:
-    total = 0
-    visto = set()
-    actual = trabajo_id
-    saltos = 0
-    while actual and saltos < max_saltos and actual not in visto:
-        visto.add(actual)
-        row = conn.execute(
-            "SELECT cantidadproducida, origen FROM Trabajos WHERE iditemtrabajo=?", (actual,)
-        ).fetchone()
-        if not row:
+def _trabajo_cadena_cantidades_producidas(trabajo_ids: Iterable[int]) -> dict[int, int]:
+    ids = set(trabajo_ids)
+    consultados = set()
+    trabajos = {}
+    pendientes = ids
+    for _ in range(20):
+        if not pendientes:
             break
-        total += row["cantidadproducida"] or 0
-        actual = row["origen"]
-        saltos += 1
-    return total
+        consultados.update(pendientes)
+        lote = _consultar_ids_access("""
+            SELECT iditemtrabajo, cantidadproducida, origen
+            FROM Trabajos WHERE iditemtrabajo IN ({ids})
+        """, pendientes)
+        trabajos.update((row["iditemtrabajo"], row) for row in lote)
+        pendientes = {row["origen"] for row in lote if row["origen"]} - consultados
+
+    cantidades = {}
+    for tid in ids:
+        total = 0
+        vistos = set()
+        actual = tid
+        for _ in range(20):
+            if actual not in trabajos or actual in vistos:
+                break
+            vistos.add(actual)
+            row = trabajos[actual]
+            total += row["cantidadproducida"] or 0
+            actual = row["origen"]
+        cantidades[tid] = total
+    return cantidades
 
 
 @app.get("/api/trabajos_ocultos")
 def get_trabajos_ocultos(user: dict = Depends(_get_auth_user)):
-    # LEFT JOIN hasta Trabajos/pieza/cliente (no solo el id) para que "OT
-    # trabadas" en Pendiente de fundir pueda mostrar qué OT es cada una sin
-    # una segunda consulta -- LEFT y no JOIN por si alguna vez el trabajo_id
-    # ya no existiera en el espejo, la fila de _trabajo_oculto se sigue
-    # viendo igual (con esos campos en None) en vez de desaparecer sola.
     conn = get_db()
     try:
         _trabajo_oculto_purgar_cambiados(conn)
         rows = conn.execute("""
-            SELECT o.trabajo_id, o.oculto_por_legajo, o.oculto_en, u.nombre as oculto_por_nombre,
-                   t.estadotrabajo, np.nombrepieza,
-                   COALESCE(c.nombrefantasía, c.nombrecliente) as cliente_nombre,
-                   idp.cantidadpedida
+            SELECT o.trabajo_id, o.oculto_por_legajo, o.oculto_en, u.nombre AS oculto_por_nombre
             FROM _trabajo_oculto o
-            LEFT JOIN _usuarios u        ON u.legajo = o.oculto_por_legajo
-            LEFT JOIN Trabajos t         ON t.iditemtrabajo = o.trabajo_id
-            LEFT JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido
-            LEFT JOIN Pedidos p          ON p.idpedido = idp.idpedido
-            LEFT JOIN Clientes c         ON c.códigocliente = p.códigocliente
-            LEFT JOIN NombreDePiezas np  ON np.id = idp.idpieza
+            LEFT JOIN _usuarios u ON u.legajo = o.oculto_por_legajo
             ORDER BY o.oculto_en DESC
         """).fetchall()
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["cantidad_producida_cadena"] = _trabajo_cadena_cantidad_producida(conn, r["trabajo_id"])
-            result.append(d)
-        return result
     finally:
         conn.close()
+
+    ids = [row["trabajo_id"] for row in rows]
+    trabajos = {}
+    for row in _consultar_ids_access("""
+        SELECT t.iditemtrabajo, t.estadotrabajo, np.nombrepieza, idp.cantidadpedida,
+               IIF(c.nombrefantasía IS NULL, c.nombrecliente, c.nombrefantasía) AS cliente_nombre
+        FROM ((((Trabajos t
+            LEFT JOIN ItemDetallePedido idp ON idp.iditempedido = t.iditempedido)
+            LEFT JOIN Pedidos p ON p.idpedido = idp.idpedido)
+            LEFT JOIN Clientes c ON c.códigocliente = p.códigocliente)
+            LEFT JOIN NombreDePiezas np ON np.id = idp.idpieza)
+        WHERE t.iditemtrabajo IN ({ids})
+    """, ids):
+        trabajos[row.pop("iditemtrabajo")] = row
+    cantidades = _trabajo_cadena_cantidades_producidas(ids)
+    vacio = dict.fromkeys(("estadotrabajo", "nombrepieza", "cantidadpedida", "cliente_nombre"))
+    return [{**row, **trabajos.get(row["trabajo_id"], vacio),
+             "cantidad_producida_cadena": cantidades[row["trabajo_id"]]} for row in rows]
 
 
 @app.post("/api/trabajos_ocultos/{trabajo_id}")
 def post_trabajo_oculto(trabajo_id: int, user: dict = Depends(_get_auth_user)):
+    t = _access_first("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,))
+    if not t:
+        raise HTTPException(404, f"OT {trabajo_id} no encontrada")
+    # Impresas y confirmadas incluyen los reemplazos visibles en Cargar moldeo.
+    if (t["estadotrabajo"] or "").upper() not in ("P", "I", "O", "C"):
+        raise HTTPException(400, "Solo se pueden ocultar OT en estado Inicial, Programado, Impreso o Confirmado")
     conn = get_db()
     try:
-        t = conn.execute("SELECT estadotrabajo FROM Trabajos WHERE iditemtrabajo=?", (trabajo_id,)).fetchone()
-        if not t:
-            raise HTTPException(404, f"OT {trabajo_id} no encontrada")
-        # Mismo criterio que responsables_moldeo/ayudantes: 'O' (Impreso) y
-        # 'C' (Confirmado) son los reemplazos para moldear, visibles y
-        # accionables en Cargar moldeo igual que Inicial/Programado.
-        if (t["estadotrabajo"] or "").upper() not in ("P", "I", "O", "C"):
-            raise HTTPException(400, "Solo se pueden ocultar OT en estado Inicial, Programado, Impreso o Confirmado")
         conn.execute(
             "INSERT INTO _trabajo_oculto (trabajo_id, oculto_por_legajo, oculto_en, estado_al_ocultar) VALUES (?,?,?,?) "
             "ON CONFLICT(trabajo_id) DO UPDATE SET oculto_por_legajo=excluded.oculto_por_legajo, "
@@ -10605,6 +11456,53 @@ def _pv_recalc_and_save(conn):
     _pv_persist_quality(conn, updated)
 
 
+_PV_PSP_SELECT = """
+    SELECT p.*, i.archivo AS archivo_vinculado, i.nombre_archivo AS nombre_archivo_informe
+    FROM _prov_psp p LEFT JOIN _prov_informes i ON i.id = p.informe_id
+"""
+
+
+def _pv_psp_json(row) -> dict:
+    data = dict(row)
+    archivo = data.pop("archivo_vinculado")
+    if archivo:
+        data["archivo_informe"] = archivo
+    return data
+
+
+def _pv_psp_row(conn, psp_id: int):
+    row = conn.execute(_PV_PSP_SELECT + " WHERE p.id = ?", (psp_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Registro PSP no encontrado")
+    return row
+
+
+def _pv_informe_fila(conn, informe_id: int):
+    row = conn.execute("SELECT * FROM _prov_informes WHERE id = ?", (informe_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Informe de calidad no encontrado")
+    return row
+
+
+def _pv_informe_valor(value: str | None) -> str:
+    return _uc.normalize("NFC", (value or "").strip()).casefold()
+
+
+def _pv_informe_clave(data) -> tuple:
+    return tuple(_pv_informe_valor(data[k]) for k in ("proveedor", "producto", "partida"))
+
+
+def _pv_validar_vinculo(conn, informe_id, tanda) -> int:
+    try:
+        informe_id = int(informe_id)
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, "Informe inválido")
+    informe = _pv_informe_fila(conn, informe_id)
+    if _pv_informe_clave(informe) != _pv_informe_clave(tanda):
+        raise HTTPException(409, "El informe corresponde a otro proveedor, producto o lote")
+    return informe_id
+
+
 @app.get("/api/prov/psp")
 def prov_get_psp(
     proveedor:    Optional[str] = Query(None),
@@ -10616,23 +11514,23 @@ def prov_get_psp(
 ):
     conn = get_db()
     try:
-        q = "SELECT * FROM _prov_psp WHERE 1=1"
+        q = _PV_PSP_SELECT + " WHERE 1=1"
         params: list = []
         if proveedor:
-            q += " AND lower(proveedor) LIKE lower(?)"
+            q += " AND lower(p.proveedor) LIKE lower(?)"
             params.append(f"%{proveedor}%")
         if producto:
-            q += " AND lower(producto) LIKE lower(?)"
+            q += " AND lower(p.producto) LIKE lower(?)"
             params.append(f"%{producto}%")
         if fecha_desde:
-            q += " AND fecha >= ?"
+            q += " AND p.fecha >= ?"
             params.append(fecha_desde)
         if fecha_hasta:
-            q += " AND fecha <= ?"
+            q += " AND p.fecha <= ?"
             params.append(fecha_hasta)
-        q += " ORDER BY fecha DESC, id DESC LIMIT ?"
+        q += " ORDER BY p.fecha DESC, p.id DESC LIMIT ?"
         params.append(limit)
-        return [dict(r) for r in conn.execute(q, params).fetchall()]
+        return [_pv_psp_json(r) for r in conn.execute(q, params)]
     finally:
         conn.close()
 
@@ -10641,10 +11539,7 @@ def prov_get_psp(
 def prov_get_psp_one(psp_id: int, user: dict = Depends(_pv_require_prov)):
     conn = get_db()
     try:
-        row = conn.execute("SELECT * FROM _prov_psp WHERE id=?", (psp_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Registro PSP no encontrado")
-        return dict(row)
+        return _pv_psp_json(_pv_psp_row(conn, psp_id))
     finally:
         conn.close()
 
@@ -10659,11 +11554,18 @@ async def prov_create_psp(req: Request, user: dict = Depends(_pv_require_prov)):
         raise HTTPException(400, "producto, proveedor y fecha son requeridos")
     conn = get_db()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        partida = str(body.get("partida") or "").strip()
+        informe_id = body.get("informe_id")
+        if informe_id is not None:
+            informe_id = _pv_validar_vinculo(conn, informe_id, {
+                "proveedor": proveedor, "producto": producto, "partida": partida,
+            })
         cur = conn.execute(
             "INSERT INTO _prov_psp (producto,proveedor,grupo,etp,fecha,cant_recibida,unidad,"
             "cant_observada,motivo,tiene_remito,control_visual,tiene_informe,"
-            "partida,remito,observaciones,archivo_informe,created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "partida,remito,observaciones,archivo_informe,created_at,informe_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (producto, proveedor,
              str(body.get("grupo","")),
              str(body.get("etp","")),
@@ -10674,17 +11576,17 @@ async def prov_create_psp(req: Request, user: dict = Depends(_pv_require_prov)):
              str(body.get("motivo","-")),
              1 if body.get("tiene_remito", True) else 0,
              1 if body.get("control_visual", True) else 0,
-             1 if body.get("tiene_informe", False) else 0,
-             str(body.get("partida","")),
+             1 if informe_id is not None or body.get("tiene_informe", False) else 0,
+             partida,
              str(body.get("remito","")),
              str(body.get("observaciones","")),
              "",
-             datetime.now().isoformat())
+             datetime.now().isoformat(), informe_id)
         )
         new_id = cur.lastrowid
         _pv_recalc_and_save(conn)
         conn.commit()
-        return dict(conn.execute("SELECT * FROM _prov_psp WHERE id=?", (new_id,)).fetchone())
+        return _pv_psp_json(_pv_psp_row(conn, new_id))
     finally:
         conn.close()
 
@@ -10694,8 +11596,8 @@ async def prov_update_psp(psp_id: int, req: Request, user: dict = Depends(_pv_re
     body = await req.json()
     conn = get_db()
     try:
-        if not conn.execute("SELECT id FROM _prov_psp WHERE id=?", (psp_id,)).fetchone():
-            raise HTTPException(404, "Registro PSP no encontrado")
+        conn.execute("BEGIN IMMEDIATE")
+        actual = _pv_psp_row(conn, psp_id)
         allowed = ("producto","proveedor","grupo","etp","fecha","cant_recibida","unidad",
                    "cant_observada","motivo","tiene_remito","control_visual","tiene_informe",
                    "partida","remito","observaciones")
@@ -10711,6 +11613,15 @@ async def prov_update_psp(psp_id: int, req: Request, user: dict = Depends(_pv_re
                 fields[k] = 1 if body[k] else 0
             else:
                 fields[k] = str(body[k])
+        tanda = {**dict(actual), **fields}
+        if body.get("informe_id") is not None:
+            fields["informe_id"] = _pv_validar_vinculo(conn, body["informe_id"], tanda)
+            fields["archivo_informe"] = ""
+            fields["tiene_informe"] = 1
+        elif ("informe_id" in body or fields.get("tiene_informe") == 0
+              or ((actual["informe_id"] or actual["archivo_informe"])
+                  and _pv_informe_clave(actual) != _pv_informe_clave(tanda))):
+            fields.update(informe_id=None, archivo_informe="", tiene_informe=0)
         if not fields:
             raise HTTPException(400, "Sin campos para actualizar")
         set_clause = ", ".join(f"{k}=?" for k in fields)
@@ -10718,7 +11629,7 @@ async def prov_update_psp(psp_id: int, req: Request, user: dict = Depends(_pv_re
                      list(fields.values()) + [psp_id])
         _pv_recalc_and_save(conn)
         conn.commit()
-        return dict(conn.execute("SELECT * FROM _prov_psp WHERE id=?", (psp_id,)).fetchone())
+        return _pv_psp_json(_pv_psp_row(conn, psp_id))
     finally:
         conn.close()
 
@@ -10727,17 +11638,210 @@ async def prov_update_psp(psp_id: int, req: Request, user: dict = Depends(_pv_re
 def prov_delete_psp(psp_id: int, user: dict = Depends(_pv_require_prov)):
     conn = get_db()
     try:
-        row = conn.execute("SELECT archivo_informe FROM _prov_psp WHERE id=?", (psp_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Registro PSP no encontrado")
-        if row["archivo_informe"]:
-            try:
-                (INFORMES_PSP / row["archivo_informe"]).unlink(missing_ok=True)
-            except Exception:
-                pass
+        conn.execute("BEGIN IMMEDIATE")
+        _pv_psp_row(conn, psp_id)
         conn.execute("DELETE FROM _prov_psp WHERE id=?", (psp_id,))
         _pv_recalc_and_save(conn)
         conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+def _pv_archivo_informe(archivo: str) -> Path:
+    raiz = INFORMES_PSP.resolve()
+    path = (raiz / archivo).resolve()
+    if path == raiz or not path.is_relative_to(raiz):
+        raise HTTPException(404, "Archivo no encontrado")
+    return path
+
+
+def _pv_servir_informe(archivo: str, nombre: str | None = None):
+    if not archivo:
+        raise HTTPException(404, "Sin informe adjunto")
+    path = _pv_archivo_informe(archivo)
+    if not path.is_file():
+        raise HTTPException(404, "Archivo no encontrado en disco")
+    import mimetypes
+    tipo = mimetypes.guess_type(path.name)[0]
+    vista_previa = tipo in {"application/pdf", "image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp"}
+    return FileResponse(
+        path, media_type=tipo if vista_previa else "application/octet-stream",
+        filename=nombre or path.name, content_disposition_type="inline" if vista_previa else "attachment",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def _pv_leer_informe(file: UploadFile) -> bytes:
+    limite = 20 * 1024 * 1024
+    content = await file.read(limite + 1)
+    if len(content) > limite:
+        raise HTTPException(413, "Archivo demasiado grande (máximo 20 MB)")
+    if not content:
+        raise HTTPException(400, "El archivo está vacío")
+    return content
+
+
+def _pv_guardar_informe(conn, file: UploadFile, content: bytes, datos: dict) -> tuple[int, Path]:
+    caracteres_invalidos = r'[\x00-\x1f\x7f<>:"/\\|?*]+'
+    nombre = Path((file.filename or "").replace("\\", "/")).name
+    nombre = re.sub(caracteres_invalidos, "_", nombre).strip(" .") or "informe"
+    ruta_nombre = Path(nombre)
+    ext = ruta_nombre.suffix.lower()
+    if not ext[1:].isalnum() or len(ext) > 10:
+        ext = ".bin"
+        nombre = nombre[:180]
+    else:
+        nombre = ruta_nombre.stem[:180] + ruta_nombre.suffix
+    carpeta = Path(_pv_safe_file(datos["proveedor"])[:80], _pv_safe_file(datos["producto"])[:80])
+    partida = re.sub(caracteres_invalidos, "_", datos["partida"]).strip(" .")
+    base = f"Partida-{partida[:36].rstrip(' .')}" if partida else secrets.token_hex(16)
+    numero = 1
+    while True:
+        sufijo = f"-{numero}" if numero > 1 else ""
+        archivo = (carpeta / f"{base}{sufijo}{ext}").as_posix()
+        path = _pv_archivo_informe(archivo)
+        # Un informe histórico puede seguir vinculado aunque falte su archivo en disco.
+        if not _pv_informe_archivo_en_uso(conn, archivo):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                dest = path.open("xb")
+                break
+            except FileExistsError:
+                pass
+        numero += 1
+    if partida:
+        nombre = path.name
+    try:
+        with dest:
+            dest.write(content)
+        informe_id = conn.execute("""
+            INSERT INTO _prov_informes (proveedor, producto, partida, fecha, archivo, nombre_archivo, observaciones, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (datos["proveedor"], datos["producto"], datos["partida"], datos["fecha"], archivo, nombre,
+              datos.get("observaciones", ""), datetime.now().isoformat())).lastrowid
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return informe_id, path
+
+
+def _pv_informe_archivo_en_uso(conn, archivo: str) -> bool:
+    return conn.execute("""
+        SELECT 1 FROM _prov_informes WHERE archivo = ? COLLATE NOCASE
+        UNION ALL SELECT 1 FROM _prov_psp WHERE archivo_informe = ? COLLATE NOCASE LIMIT 1
+    """, (archivo, archivo)).fetchone() is not None
+
+
+def _pv_informes_json(conn, rows) -> list[dict]:
+    informes = {row["id"]: {**dict(row), "psp_ids": []} for row in rows}
+    if informes:
+        ph = ",".join("?" * len(informes))
+        for r in conn.execute(
+            f"SELECT informe_id, id FROM _prov_psp WHERE informe_id IN ({ph}) ORDER BY id", list(informes),
+        ):
+            informes[r["informe_id"]]["psp_ids"].append(r["id"])
+    return list(informes.values())
+
+
+@app.get("/api/prov/informes")
+def prov_get_informes(
+    proveedor: str | None = None,
+    producto: str | None = None,
+    partida: str | None = None,
+    fecha_desde: date_cls | None = None,
+    fecha_hasta: date_cls | None = None,
+    limit: int = Query(30, ge=1, le=100),
+    user: dict = Depends(_pv_require_prov),
+):
+    conn = get_db()
+    try:
+        conn.create_function("prov_clave", 1, _pv_informe_valor)
+        filtros, params = [], []
+        for col, valor in (("proveedor", proveedor), ("producto", producto), ("partida", partida)):
+            if valor is not None:
+                filtros.append(f"prov_clave({col}) = ?")
+                params.append(_pv_informe_valor(valor))
+        if fecha_desde:
+            filtros.append("fecha >= ?")
+            params.append(fecha_desde.isoformat())
+        if fecha_hasta:
+            filtros.append("fecha <= ?")
+            params.append(fecha_hasta.isoformat())
+        where = "WHERE " + " AND ".join(filtros) if filtros else ""
+        rows = conn.execute(f"SELECT * FROM _prov_informes {where} ORDER BY fecha DESC, id DESC LIMIT ?",
+                            [*params, limit]).fetchall()
+        return _pv_informes_json(conn, rows)
+    finally:
+        conn.close()
+
+
+@app.post("/api/prov/informes", status_code=201)
+async def prov_create_informe(
+    file: UploadFile = File(...),
+    proveedor: str = Form(...),
+    producto: str = Form(...),
+    partida: str = Form(""),
+    fecha: date_cls = Form(...),
+    observaciones: str = Form(""),
+    user: dict = Depends(_pv_require_prov),
+):
+    datos = {"proveedor": proveedor.strip(), "producto": producto.strip(), "partida": partida.strip(),
+             "fecha": fecha.isoformat(), "observaciones": observaciones.strip()}
+    if not datos["proveedor"] or not datos["producto"]:
+        raise HTTPException(400, "Proveedor y producto son requeridos")
+    content = await _pv_leer_informe(file)
+    path = None
+    conn = get_db()
+    try:
+        informe_id, path = _pv_guardar_informe(conn, file, content, datos)
+        informe = _pv_informes_json(conn, [_pv_informe_fila(conn, informe_id)])[0]
+        conn.commit()
+        return informe
+    except Exception:
+        if path:
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        conn.close()
+
+
+@app.get("/api/prov/informes/{informe_id}")
+def prov_get_informe(informe_id: int, user: dict = Depends(_pv_require_prov)):
+    conn = get_db()
+    try:
+        return _pv_informes_json(conn, [_pv_informe_fila(conn, informe_id)])[0]
+    finally:
+        conn.close()
+
+
+@app.get("/api/prov/informes/{informe_id}/archivo")
+def prov_download_informe_compartido(informe_id: int, user: dict = Depends(_pv_require_prov)):
+    conn = get_db()
+    try:
+        informe = _pv_informe_fila(conn, informe_id)
+        return _pv_servir_informe(informe["archivo"], informe["nombre_archivo"])
+    finally:
+        conn.close()
+
+
+@app.delete("/api/prov/informes/{informe_id}")
+def prov_delete_informe_compartido(informe_id: int, user: dict = Depends(_pv_require_prov)):
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        informe = _pv_informe_fila(conn, informe_id)
+        if conn.execute("SELECT 1 FROM _prov_psp WHERE informe_id = ?", (informe_id,)).fetchone():
+            raise HTTPException(409, "El informe sigue vinculado a una o más tandas")
+        archivo = informe["archivo"]
+        conn.execute("DELETE FROM _prov_informes WHERE id = ?", (informe_id,))
+        compartido = _pv_informe_archivo_en_uso(conn, archivo)
+        conn.commit()
+        if not compartido:
+            try:
+                _pv_archivo_informe(archivo).unlink(missing_ok=True)
+            except (OSError, HTTPException) as exc:
+                log.warning("No se pudo quitar el archivo del informe PSP %s: %s", informe_id, exc)
         return {"ok": True}
     finally:
         conn.close()
@@ -10750,32 +11854,24 @@ async def prov_upload_informe(
     partida: str = Form(""),
     user: dict = Depends(_pv_require_prov),
 ):
+    content = await _pv_leer_informe(file)
     conn = get_db()
+    path = None
     try:
-        row = conn.execute(
-            "SELECT producto, proveedor FROM _prov_psp WHERE id=?", (psp_id,)
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "Registro PSP no encontrado")
-        content = await file.read()
-        if len(content) > 20 * 1024 * 1024:
-            raise HTTPException(413, "Archivo demasiado grande (máximo 20 MB)")
-        ext = Path(file.filename or "archivo.bin").suffix.lower() or ".bin"
-        safe_prov = _pv_safe_file(row["proveedor"])
-        safe_prod = _pv_safe_file(row["producto"])
-        safe_part = _pv_safe_file(partida or str(psp_id))
-        dest_dir  = INFORMES_PSP / safe_prov / safe_prod
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        filename  = f"{safe_part}{ext}"
-        dest_path = dest_dir / filename
-        dest_path.write_bytes(content)
-        rel_path  = f"{safe_prov}/{safe_prod}/{filename}"
-        conn.execute(
-            "UPDATE _prov_psp SET tiene_informe=1, partida=?, archivo_informe=? WHERE id=?",
-            (partida or row[0], rel_path, psp_id)
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        datos = dict(_pv_psp_row(conn, psp_id))
+        datos["partida"] = partida.strip() or datos["partida"] or ""
+        informe_id, path = _pv_guardar_informe(conn, file, content, datos)
+        conn.execute("""
+            UPDATE _prov_psp SET tiene_informe = 1, partida = ?, informe_id = ?, archivo_informe = '' WHERE id = ?
+        """, (datos["partida"], informe_id, psp_id))
+        tanda = _pv_psp_json(_pv_psp_row(conn, psp_id))
         conn.commit()
-        return {"ok": True, "archivo_informe": rel_path}
+        return {"ok": True, "archivo_informe": tanda["archivo_informe"], "informe_id": informe_id}
+    except Exception:
+        if path:
+            path.unlink(missing_ok=True)
+        raise
     finally:
         conn.close()
 
@@ -10784,31 +11880,21 @@ async def prov_upload_informe(
 def prov_download_informe(psp_id: int, user: dict = Depends(_pv_require_prov)):
     conn = get_db()
     try:
-        row = conn.execute("SELECT archivo_informe FROM _prov_psp WHERE id=?", (psp_id,)).fetchone()
+        tanda = _pv_psp_json(_pv_psp_row(conn, psp_id))
+        return _pv_servir_informe(tanda["archivo_informe"], tanda["nombre_archivo_informe"])
     finally:
         conn.close()
-    if not row or not row["archivo_informe"]:
-        raise HTTPException(404, "Sin informe adjunto")
-    path = INFORMES_PSP / row["archivo_informe"]
-    if not path.exists():
-        raise HTTPException(404, "Archivo no encontrado en disco")
-    import mimetypes
-    mt = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    return FileResponse(str(path), media_type=mt, filename=path.name)
 
 
 @app.delete("/api/prov/psp/{psp_id}/informe")
 def prov_delete_informe(psp_id: int, user: dict = Depends(_pv_require_prov)):
     conn = get_db()
     try:
-        row = conn.execute("SELECT archivo_informe FROM _prov_psp WHERE id=?", (psp_id,)).fetchone()
-        if not row:
+        row = conn.execute("""
+            UPDATE _prov_psp SET tiene_informe = 0, informe_id = NULL, archivo_informe = '' WHERE id = ?
+        """, (psp_id,))
+        if row.rowcount == 0:
             raise HTTPException(404, "Registro PSP no encontrado")
-        if row["archivo_informe"]:
-            p = INFORMES_PSP / row["archivo_informe"]
-            if p.exists():
-                p.unlink(missing_ok=True)
-        conn.execute("UPDATE _prov_psp SET tiene_informe=0, archivo_informe='' WHERE id=?", (psp_id,))
         conn.commit()
         return {"ok": True}
     finally:
@@ -11671,6 +12757,39 @@ async def post_pieza_foto(pieza_id: int, file: UploadFile = File(...), user: dic
     finally:
         conn.close()
     return {"ok": True}
+
+
+@app.get("/api/piezas/fotos_disponibles")
+def get_piezas_fotos_disponibles(
+    pieza: list[Annotated[int, Field(ge=1)]] = Query(min_length=1, max_length=200),
+    user: dict = Depends(_get_auth_user),
+) -> dict[int, list[str]]:
+    ids = list(dict.fromkeys(pieza))
+    conn = get_db()
+    try:
+        fotos = {pieza_id: [f"/api/piezas/{pieza_id}/foto"] for pieza_id in ids
+                 if _pieza_foto_path(pieza_id).is_file() and not _dato_oculto_get(conn, "pieza", pieza_id)}
+        # La ficha de la pieza abre el primer modelo según este mismo orden.
+        modelo_por_pieza = {}
+        for modelo in _modelos_de_piezas_access(ids):
+            modelo_por_pieza.setdefault(modelo["pieza_id"], modelo["códigomodelo"])
+        por_modelo = _fotos_modelos_access(modelo_por_pieza.values())
+        urls_por_modelo = {}
+        for modelo_id in set(modelo_por_pieza.values()):
+            urls = []
+            for foto in por_modelo.get(modelo_id, []):
+                nombre = foto["enlacefotomodelo"]
+                if nombre and nombre not in (".", "..") and not any(c in nombre for c in "/\\:"):
+                    urls.append("/api/fotos/modelos/" + urllib.parse.quote(nombre, safe=""))
+            if _modelo_foto_subida_path(modelo_id).is_file() and not _dato_oculto_get(conn, "modelo", modelo_id):
+                urls.append(f"/api/modelos/{modelo_id}/foto_subida")
+            urls_por_modelo[modelo_id] = list(dict.fromkeys(urls))
+        for pieza_id, modelo_id in modelo_por_pieza.items():
+            if urls_por_modelo[modelo_id]:
+                fotos.setdefault(pieza_id, []).extend(urls_por_modelo[modelo_id])
+        return fotos
+    finally:
+        conn.close()
 
 
 @app.get("/api/piezas/{pieza_id}/foto")
